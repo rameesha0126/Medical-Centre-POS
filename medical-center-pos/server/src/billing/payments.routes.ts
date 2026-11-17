@@ -14,6 +14,7 @@ const createPaymentSchema = z.object({
 });
 
 const createRefundSchema = z.object({
+  request_key: z.string().uuid(),
   amount_minor: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
   reason: z.string().trim().min(1).max(500),
   refund_method: z.enum(["CASH", "BANK_TRANSFER", "QR"]),
@@ -86,6 +87,24 @@ function getInvoiceBalance(invoiceId: string) {
     outstanding_minor: outstandingMinor,
   };
 }
+
+type RecordedRefundResponse = {
+  message: string;
+  refund: {
+    id: string;
+    payment_id: string;
+    invoice_id: string;
+    amount_minor: number;
+    reason: string;
+    refund_method: "CASH" | "BANK_TRANSFER" | "QR";
+    cash_session_id: string | null;
+    refunded_by: string;
+    provider_allocations:
+      z.infer<typeof createRefundSchema>["provider_allocations"];
+  };
+  remaining_refundable_minor: number;
+  balance: NonNullable<ReturnType<typeof getInvoiceBalance>>;
+};
 
 // POST /api/invoices/:id/payments
 // Record a full or partial payment.
@@ -405,8 +424,44 @@ router.post(
     const user = res.locals.user as User;
     const refundId = randomUUID();
 
+    const requestJson = JSON.stringify({
+      invoice_id: invoiceId,
+      payment_id: paymentId,
+      amount_minor: data.amount_minor,
+      reason: data.reason,
+      refund_method: data.refund_method,
+      provider_allocations: [...data.provider_allocations].sort(
+        (left, right) => left.invoice_item_id.localeCompare(right.invoice_item_id),
+      ),
+    });
+
     try {
       const recordRefund = db.transaction(() => {
+        const existing = db.prepare(`
+          SELECT request_json, response_json
+          FROM refund_requests
+          WHERE request_key = ?
+        `).get(data.request_key) as {
+          request_json: string;
+          response_json: string;
+        } | undefined;
+
+        if (existing) {
+          if (existing.request_json !== requestJson) {
+            return {
+              success: false as const,
+              status: 409,
+              error: "This request key was already used for different refund details.",
+            };
+          }
+
+          return {
+            success: true as const,
+            replayed: true,
+            response: JSON.parse(existing.response_json) as RecordedRefundResponse,
+          };
+        }
+
         const invoice = db.prepare(`
           SELECT id, invoice_number, total_minor, status
           FROM invoices
@@ -707,6 +762,7 @@ router.post(
           user.id,
           refundId,
           JSON.stringify({
+            request_key: data.request_key,
             invoice_id: invoiceId,
             invoice_number: invoice.invoice_number,
             payment_id: paymentId,
@@ -724,15 +780,45 @@ router.post(
           }),
         );
 
+        const balance = getInvoiceBalance(invoiceId);
+
+        if (!balance) {
+          throw new Error("Invoice disappeared while recording its refund.");
+        }
+
+        const response: RecordedRefundResponse = {
+          message: "Refund recorded successfully.",
+          refund: {
+            id: refundId,
+            payment_id: paymentId,
+            invoice_id: invoiceId,
+            amount_minor: data.amount_minor,
+            reason: data.reason,
+            refund_method: data.refund_method,
+            cash_session_id: cashSessionId,
+            refunded_by: user.id,
+            provider_allocations: data.provider_allocations,
+          },
+          remaining_refundable_minor: refundableMinor - data.amount_minor,
+          balance,
+        };
+
+        db.prepare(`
+          INSERT INTO refund_requests (
+            request_key, refund_id, request_json, response_json
+          )
+          VALUES (?, ?, ?, ?)
+        `).run(
+          data.request_key,
+          refundId,
+          requestJson,
+          JSON.stringify(response),
+        );
+
         return {
           success: true as const,
-          cashSessionId,
-          remaining_refundable_minor:
-            refundableMinor - data.amount_minor,
-          invoice_status: newStatus,
-          total_paid_minor: netPaid,
-          total_refunded_minor: totals.total_refunded_minor,
-          outstanding_minor: outstanding,
+          replayed: false,
+          response,
         };
       });
 
@@ -748,24 +834,9 @@ router.post(
         return;
       }
 
-      const balance = getInvoiceBalance(invoiceId);
-
-      res.status(201).json({
-        message: "Refund recorded successfully.",
-        refund: {
-          id: refundId,
-          payment_id: paymentId,
-          invoice_id: invoiceId,
-          amount_minor: data.amount_minor,
-          reason: data.reason,
-          refund_method: data.refund_method,
-          cash_session_id: result.cashSessionId,
-          refunded_by: user.id,
-          provider_allocations: data.provider_allocations,
-        },
-        remaining_refundable_minor:
-          result.remaining_refundable_minor,
-        balance,
+      res.status(result.replayed ? 200 : 201).json({
+        ...result.response,
+        replayed: result.replayed,
       });
     } catch (error) {
       console.error("Refund recording failed:", error);

@@ -1355,5 +1355,166 @@ router.get("/doctors/:doctorId/adjustment-recoveries", requireAuth, (req, res) =
         total_recovered_minor: recoveries.reduce((total, recovery) => total + recovery.amount_minor, 0),
     });
 });
+const settlementHistoryQuerySchema = z.object({
+    limit: z.coerce.number().int().min(1).max(100).default(50),
+    offset: z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0),
+});
+router.get("/doctors/:doctorId/settlements", requireAuth, (req, res) => {
+    const doctorId = uuidSchema.safeParse(req.params.doctorId);
+    const query = settlementHistoryQuerySchema.safeParse(req.query);
+    if (!doctorId.success || !query.success) {
+        res.status(400).json({
+            error: "Provide a valid doctor ID, limit from 1 to 100, and nonnegative offset.",
+        });
+        return;
+    }
+    const doctor = db.prepare(`
+    SELECT id, full_name
+    FROM doctors
+    WHERE id = ?
+  `).get(doctorId.data);
+    if (!doctor) {
+        res.status(404).json({ error: "Doctor not found." });
+        return;
+    }
+    const { limit, offset } = query.data;
+    const rows = db.prepare(`
+    SELECT
+      ps.id,
+      ps.period_start,
+      ps.period_end,
+      ps.status,
+      ps.amount_due_minor,
+      ps.amount_paid_minor,
+      ps.amount_recovered_minor,
+      ps.created_by,
+      ps.created_at,
+      (
+        SELECT COUNT(*)
+        FROM provider_settlement_items psi
+        WHERE psi.settlement_id = ps.id
+      ) AS item_count,
+      (
+        SELECT COUNT(*)
+        FROM provider_payouts pp
+        WHERE pp.settlement_id = ps.id
+      ) AS payout_count,
+      COALESCE((
+        SELECT SUM(pp.amount_minor)
+        FROM provider_payouts pp
+        WHERE pp.settlement_id = ps.id
+      ), 0) AS recorded_payout_total_minor
+    FROM provider_settlements ps
+    WHERE ps.provider_type = 'DOCTOR'
+      AND ps.doctor_id = ?
+    ORDER BY ps.created_at DESC, ps.id DESC
+    LIMIT ? OFFSET ?
+  `).all(doctor.id, limit + 1, offset);
+    const hasMore = rows.length > limit;
+    res.json({
+        doctor,
+        settlements: rows.slice(0, limit),
+        pagination: {
+            limit,
+            offset,
+            has_more: hasMore,
+            next_offset: hasMore ? offset + limit : null,
+        },
+    });
+});
+router.get("/doctors/:doctorId/settlements/:settlementId", requireAuth, (req, res) => {
+    const doctorId = uuidSchema.safeParse(req.params.doctorId);
+    const settlementId = uuidSchema.safeParse(req.params.settlementId);
+    if (!doctorId.success || !settlementId.success) {
+        res.status(400).json({ error: "Invalid doctor or settlement ID." });
+        return;
+    }
+    const readDetails = db.transaction(() => {
+        const settlement = db.prepare(`
+        SELECT
+          ps.id,
+          ps.doctor_id,
+          d.full_name AS doctor_name,
+          ps.period_start,
+          ps.period_end,
+          ps.status,
+          ps.amount_due_minor,
+          ps.amount_paid_minor,
+          ps.amount_recovered_minor,
+          ps.created_by,
+          ps.created_at
+        FROM provider_settlements ps
+        JOIN doctors d ON d.id = ps.doctor_id
+        WHERE ps.id = ?
+          AND ps.doctor_id = ?
+          AND ps.provider_type = 'DOCTOR'
+      `).get(settlementId.data, doctorId.data);
+        if (!settlement)
+            return null;
+        const items = db.prepare(`
+        SELECT
+          psi.id,
+          psi.invoice_item_id,
+          psi.amount_minor AS settled_amount_minor,
+          i.id AS invoice_id,
+          i.invoice_number,
+          ii.description,
+          a.id AS appointment_id,
+          a.doctor_session_id AS current_doctor_session_id,
+          a.queue_number
+        FROM provider_settlement_items psi
+        JOIN invoice_items ii ON ii.id = psi.invoice_item_id
+        JOIN invoices i ON i.id = ii.invoice_id
+        LEFT JOIN appointments a ON a.id = i.appointment_id
+        WHERE psi.settlement_id = ?
+        ORDER BY a.queue_number, psi.id
+      `).all(settlementId.data);
+        const payouts = db.prepare(`
+        SELECT
+          id,
+          amount_minor,
+          method,
+          reference,
+          cash_session_id,
+          paid_by,
+          paid_at
+        FROM provider_payouts
+        WHERE settlement_id = ?
+        ORDER BY paid_at, id
+      `).all(settlementId.data);
+        const deductions = db.prepare(`
+        SELECT
+          r.id AS recovery_id,
+          r.request_key,
+          ri.adjustment_id,
+          psa.settlement_id AS source_settlement_id,
+          rpa.refund_id,
+          rpa.invoice_item_id AS source_invoice_item_id,
+          ri.amount_minor,
+          r.created_by,
+          r.created_at
+        FROM provider_adjustment_recoveries r
+        JOIN provider_adjustment_recovery_items ri
+          ON ri.recovery_id = r.id
+        JOIN provider_settlement_adjustments psa
+          ON psa.id = ri.adjustment_id
+        JOIN refund_provider_allocations rpa
+          ON rpa.id = psa.refund_provider_allocation_id
+        WHERE r.target_settlement_id = ?
+          AND r.doctor_id = ?
+          AND r.recovery_kind = 'PAYOUT_DEDUCTION'
+        ORDER BY r.created_at, r.id, ri.id
+      `).all(settlementId.data, doctorId.data);
+        return { settlement, items, payouts, deductions };
+    });
+    const details = readDetails();
+    if (!details) {
+        res.status(404).json({
+            error: "Doctor settlement not found.",
+        });
+        return;
+    }
+    res.json(details);
+});
 export default router;
 //# sourceMappingURL=doctor-sessions.routes.js.map

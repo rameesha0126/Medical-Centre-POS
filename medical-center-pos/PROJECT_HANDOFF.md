@@ -1,6 +1,6 @@
 # Medical Centre POS project handoff
 
-Last updated: 2026-11-13, through Step 4F.38.
+Last updated: 2026-11-17, through Step 4F.41.
 
 The current source checkout is the reference for implemented behavior. “Start POS Project” and “Continue POS Project Development” record prior decisions and user-reported tests. This update consolidates the supplied handoff and reported results; source code and database state were not independently inspected or tests rerun for this update.
 
@@ -110,55 +110,180 @@ opening_float_minor
 
 Payout deductions have no cash effect. Recovery cash totals sum event headers, avoiding duplicate counting across allocation rows.
 
+## Patient-refund retry protection — Step 4F.39
+
+User-reported migration, TypeScript build, and Postman checks passed.
+
+### Source file and migration
+
+- `server/src/billing/payments.routes.ts`
+- `server/migrations/010_refund_request_tracking.sql`
+
+### Implemented behavior
+
+- New patient-refund requests require a UUID `request_key`.
+- Migration 010 creates `refund_requests`, storing the request key, refund ID, normalized request JSON, and original response JSON.
+- Refund creation and request tracking occur in the same transaction as the related allocations, adjustments, and audit entry.
+- Exact successful retries return the original recorded response and refund ID with `replayed: true`.
+- Reusing a successful request key with different refund details returns HTTP 409.
+- Missing request keys return HTTP 400.
+- Provider allocations are sorted by invoice-item ID when comparing requests, allowing the same allocations in a different order.
+- Existing refunds remain unchanged. Retry protection applies to requests recorded through the new tracking table.
+- Replayed balance values represent the original response snapshot, not a fresh balance calculation.
+
+### Reported passing checks
+
+- Migration 010 applied successfully in the disposable database.
+- TypeScript build passed.
+- First refund POST returned HTTP 201 and `replayed: false`.
+- Identical retry returned HTTP 200, `replayed: true`, and the same refund ID:
+  `9430be07-5fe3-4513-803e-c5a8f473c624`.
+- Changing the amount while retaining the same key returned HTTP 409.
+- Omitting the key returned HTTP 400.
+
+Cash-refund replay after drawer closure and reordered-allocation replay remain unreported.
+
+
+## Doctor settlement history and details — Steps 4F.40–4F.41
+
+User-reported TypeScript builds and settlement history/detail checks passed.
+
+### Source file
+
+- `server/src/doctor-sessions/doctor-sessions.routes.ts`
+
+### Implemented endpoints
+
+Both endpoints require authentication. Paths are relative to `/api/doctor-sessions`.
+
+- `GET /doctors/:doctorId/settlements`
+- `GET /doctors/:doctorId/settlements/:settlementId`
+
+### History behavior — Step 4F.40
+
+- Lists settlements for the selected doctor.
+- Returns settlement headers, item counts, payout counts, and recorded payout totals.
+- Reports `amount_due_minor`, `amount_paid_minor`, and `amount_recovered_minor` separately.
+- Uses separate aggregate subqueries to avoid multiplying totals through joins.
+- Orders results by creation time descending, then settlement ID descending.
+- Supports `limit` from 1 to 100, defaulting to 50, and nonnegative `offset`.
+- Returns `has_more` and `next_offset`.
+
+### Reported passing history checks
+
+- TypeScript build passed.
+- History GET returned HTTP 200 with six settlements.
+- Every returned settlement's recorded payout total matched `amount_paid_minor`.
+- The partial-deduction settlement showed 2000 due, 1000 paid, and 1000 recovered.
+- The fully deducted settlement showed 2000 due, zero paid, 2000 recovered, and zero payout rows.
+
+Pagination and invalid-limit tests remain unreported.
+
+### Detail behavior — Step 4F.41
+
+- Returns the settlement header, invoice items, payouts, and deductions applied against that settlement.
+- Restricts the lookup to the requested doctor and provider type `DOCTOR`.
+- Reads all sections within one transaction for a consistent database snapshot.
+- Uses historical settlement-item amounts as `settled_amount_minor`.
+- Labels the appointment's current session association as `current_doctor_session_id`; this is not a historical session snapshot.
+- Deductions include their source adjustment, original settlement, refund, and source invoice item.
+- Later refund adjustments against a settlement remain available through the adjustment endpoints; the detail response's `deductions` list represents recoveries applied against that settlement.
+
+### Reported passing detail checks
+
+- TypeScript build passed.
+- Partial-deduction detail GET returned HTTP 200 for:
+  `c84bfb52-8308-484c-8252-a053f03b2b0f`.
+- Its 2000-minor-unit entitlement reconciled as 1000 paid plus 1000 recovered.
+- Fully deducted detail GET returned HTTP 200 for:
+  `a05f6df6-6991-4b29-9aa6-b95301cee38b`.
+- It showed zero payment and an empty payout list, consistent with full recovery by deduction.
+- Reported deduction links matched the original adjustment and settlement.
+
+Step 4F.41 is recorded as passed based on the user-reported results.
+
 ## Earlier consultation workflow tests
 
 The user reported passing booking and queueing, session activation, invoice creation, full payment, consultation start/completion, and session closure. Unresolved appointments blocked closure; closing the resolved session returned HTTP 200 with an `ACTIVE` to `COMPLETED` transition. These results were not rerun for this handoff.
 
 ## Test environment and latest recorded state
 
-Later settlement, adjustment, recovery, cash, and QR checks ran against:
+Later settlement, adjustment, recovery, cash, QR, refund-retry, and settlement history/detail checks ran against:
 
-```text
 D:\Medical Centre POS\server-post-payout-test\data\medical-center.sqlite
-```
 
 Disposable fixtures include completed sessions seeded directly in SQLite, bypassing scheduling and consultation workflow checks.
 
 A test payout with reference `TEST-4F16-001` was recorded in the primary database before the later disposable-copy tests.
 
-Migrations 007, 008, and 009 were confirmed applied in the disposable copy. Their application to the primary database remains unverified. No migration after 009 is established by this checkpoint.
+Migrations 007, 008, 009, and 010 were confirmed applied in the disposable copy. Their application to the primary database remains unverified. No migration after 010 is established by this checkpoint.
 
-Latest recorded drawer state:
+### Last reported drawer state
 
 | Drawer | Status | Recorded expected cash |
 | --- | --- | ---: |
 | `ec1cbb47-6240-45c4-ad99-2a5a3aee094d` | CLOSED; counted cash matched; zero difference | 8500 minor units |
-| `dc91d144-5d62-47ba-8dc7-8df95300c190` | OPEN at the last recorded check | 8500 minor units |
+| `dc91d144-5d62-47ba-8dc7-8df95300c190` | OPEN at the last reported drawer check | 8500 minor units |
 
-An accidental second patient-refund POST created an additional 500-minor-unit refund and pending adjustment. The parent-thread checkpoint attributes the current outstanding doctor adjustment balance of 500 minor units to:
+These drawer values were not rechecked during the later history/detail tests.
 
-```text
-595f1a1e-aca1-43d4-9661-3073e10f5535
-```
+### Last reported adjustment state
 
-This latest balance/ID is retained from the reported checkpoint, not independently queried during this handoff update. The separate QR repayment recovered adjustment `463512cd-0849-41da-b01b-78ba64156ca9`.
+An accidental second patient-refund POST created an additional 500-minor-unit refund and pending adjustment:
+
+`595f1a1e-aca1-43d4-9661-3073e10f5535`
+
+The separate QR repayment recovered adjustment:
+
+`463512cd-0849-41da-b01b-78ba64156ca9`
+
+The Step 4F.39 refund created another 500-minor-unit adjustment. Its identical retry returned the original refund and did not represent a new refund.
+
+The last reported outstanding doctor adjustment balance was therefore 1000 minor units (LKR 10), consisting of two separate 500-minor-unit adjustments. This supersedes the earlier 500-minor-unit checkpoint.
+
+These values are retained from reported results and were not independently queried during this handoff update.
 
 ## Known unfinished behavior and remaining work
 
-- Patient-refund POST requests lack request-key retry protection; repeated POSTs can create additional refunds.
+- Frontend doctor-settlement history and details — Step 4F.42.
+- Remaining Provider Settlements frontend workflows.
+- History pagination and invalid-limit tests remain unreported.
+- Settlement detail rejection checks remain unreported.
+- Cash-refund replay after drawer closure and reordered-allocation replay remain unreported.
 - Cash payouts require an open drawer but do not check available recorded drawer cash.
 - Separate daily-report integration remains unverified.
 - Application of recent migrations to the primary database remains unverified.
-- Doctor settlement history/details suitable for the frontend.
-- Provider Settlements frontend workflows.
-- Lab settlement and recovery workflows.
+- Lab settlement and recovery workflows remain unverified/incomplete.
 - Broader rejection and concurrent-request tests.
 
-## Next task
+Patient-refund request-key retry protection and backend doctor settlement history/details are implemented, with the reported passing checks recorded above.
 
-Add request-key retry protection to patient refunds before further refund testing, then implement doctor settlement history/details for the frontend.
 
-Inspect the current `server/src/billing/payments.routes.ts` before proposing an exact refund-route update. Preserve manual provider allocations, post-payout adjustments, drawer links, transactional writes, and existing response behavior while adding retry handling.
+## Next task — Step 4F.42
+
+Implement frontend doctor-settlement history and details.
+
+The first UI step should let staff:
+
+- Select a doctor.
+- Browse settlement history.
+- Open a settlement to inspect its invoice items, payouts, and deductions.
+
+Before proposing exact frontend changes, inspect the current:
+
+- `src/App.tsx`.
+- Dashboard sidebar and section-switching component, if separate.
+- Existing Provider Settlements component, if present.
+- Shared API/fetch helper.
+- Dashboard CSS.
+- Frontend `package.json`.
+
+A frontend-only ZIP excluding `node_modules` is suitable.
+
+Follow the existing navigation, authentication, API-request, and styling patterns. Preserve the distinction between gross entitlement, actual payment, and recovered deductions. Fully deducted settlements must display correctly with an empty payout list.
+
+Backend implementation and reported checks are complete through Step 4F.41. History pagination tests remain unreported.
+
 
 ## Working approach
 
