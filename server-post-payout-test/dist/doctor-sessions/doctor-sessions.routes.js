@@ -1254,6 +1254,7 @@ router.post("/doctors/:doctorId/adjustment-repayments", requireAuth, (req, res) 
                     ok: false,
                     status: 409,
                     error: "A cash session must be open before accepting a doctor repayment in cash.",
+                    code: "CASH_SESSION_REQUIRED",
                 };
             }
             cashSessionId = cashSession.id;
@@ -1300,7 +1301,10 @@ router.post("/doctors/:doctorId/adjustment-repayments", requireAuth, (req, res) 
     });
     const result = recordRepayment.immediate();
     if (!result.ok) {
-        res.status(result.status).json({ error: result.error });
+        res.status(result.status).json({
+            error: result.error,
+            ...("code" in result ? { code: result.code } : {}),
+        });
         return;
     }
     res.status(result.replayed ? 200 : 201).json({

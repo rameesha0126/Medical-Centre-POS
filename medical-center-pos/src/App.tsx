@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import "./App.css";
 
 const API = "http://localhost:3000/api";
@@ -67,6 +67,18 @@ function localDateString() {
   return `${year}-${month}-${day}`;
 }
 
+class ApiRequestError extends Error {
+  status: number;
+  code: string | undefined;
+
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = "ApiRequestError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
 async function apiRequest<T>(
   path: string,
   options: RequestInit = {},
@@ -83,7 +95,13 @@ async function apiRequest<T>(
   const data = await response.json().catch(() => ({}));
 
   if (!response.ok) {
-    throw new Error(data.error ?? `Request failed (${response.status}).`);
+    throw new ApiRequestError(
+      typeof data.error === "string"
+        ? data.error
+        : `Request failed (${response.status}).`,
+      response.status,
+      typeof data.code === "string" ? data.code : undefined,
+    );
   }
 
   return data as T;
@@ -280,6 +298,8 @@ export default function App() {
               <AppointmentsPage />
             ) : activeSection === "Patients" ? (
               <PatientsPage />
+            ) : activeSection === "Provider Settlements" ? (
+              <ProviderSettlementsPage actorId={user.id} />
             ) : (
               <section className="panel section-placeholder">
                 <div className="placeholder-symbol">✦</div>
@@ -1150,5 +1170,1749 @@ function SummaryCard({
       <p>{description}</p>
       <span className="data-pending">Awaiting database integration</span>
     </section>
+  );
+}
+
+type DoctorSettlementHistory = {
+  doctor: { id: string; full_name: string };
+  settlements: Array<{
+    id: string;
+    period_start: string;
+    period_end: string;
+    status: string;
+    amount_due_minor: number;
+    amount_paid_minor: number;
+    amount_recovered_minor: number;
+    item_count: number;
+  }>;
+  pagination: {
+    limit: number;
+    offset: number;
+    has_more: boolean;
+    next_offset: number | null;
+  };
+};
+
+const settlementCurrency = new Intl.NumberFormat("en-LK", {
+  style: "currency",
+  currency: "LKR",
+});
+
+function settlementMoney(amountMinor: number) {
+  return settlementCurrency.format(amountMinor / 100);
+}
+
+function ProviderSettlementsPage({ actorId }: { actorId: string }) {
+  const [doctors, setDoctors] = useState<Doctor[]>([]);
+  const [doctorId, setDoctorId] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [reload, setReload] = useState(0);
+  const [settlementRevision, setSettlementRevision] = useState(0);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoading(true);
+    setError("");
+
+    apiRequest<{ doctors: Doctor[] }>("/doctors", {
+      signal: controller.signal,
+    })
+      .then((data) => {
+        if (controller.signal.aborted) return;
+
+        setDoctors(data.doctors);
+        setDoctorId((current) =>
+          data.doctors.some((doctor) => doctor.id === current)
+            ? current
+            : data.doctors[0]?.id ?? "",
+        );
+      })
+      .catch((err: unknown) => {
+        if (!controller.signal.aborted) {
+          setError(
+            err instanceof Error ? err.message : "Could not load doctors.",
+          );
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+
+    return () => controller.abort();
+  }, [reload]);
+
+  return (
+    <div className="settlements-page">
+      <section className="panel">
+        <div className="panel-heading">
+          <h3>Doctor settlements</h3>
+          <p>Select a doctor to review recorded settlements.</p>
+        </div>
+
+        {loading ? (
+          <p role="status">Loading doctors…</p>
+        ) : error ? (
+          <>
+            <p className="error-message" role="alert">{error}</p>
+            <button
+              className="secondary-button"
+              onClick={() => setReload((value) => value + 1)}
+            >
+              Retry
+            </button>
+          </>
+        ) : doctors.length === 0 ? (
+          <p className="empty-state">No doctors are available.</p>
+        ) : (
+          <div className="field">
+            <label htmlFor="settlement-doctor">Doctor</label>
+            <select
+              id="settlement-doctor"
+              value={doctorId}
+              onChange={(event) => setDoctorId(event.target.value)}
+            >
+              {doctors.map((doctor) => (
+                <option key={doctor.id} value={doctor.id}>
+                  {doctorName(doctor)}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+      </section>
+
+      {!loading && !error && doctorId && (
+        <div key={doctorId} className="settlements-page">
+          <DoctorSessionSettlementPanel
+            doctorId={doctorId}
+            actorId={actorId}
+            onRecorded={() => setSettlementRevision((value) => value + 1)}
+          />
+          <DoctorAdjustmentBalancePanel
+            key={`adjustments-${settlementRevision}`}
+            doctorId={doctorId}
+            actorId={actorId}
+          />
+          <DoctorSettlementHistoryPanel
+            key={`history-${settlementRevision}`}
+            doctorId={doctorId}
+          />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function DoctorSettlementHistoryPanel({ doctorId }: { doctorId: string }) {
+  const pageSize = 5;
+  const [offset, setOffset] = useState(0);
+  const [reload, setReload] = useState(0);
+  const [data, setData] = useState<DoctorSettlementHistory | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [selectedSettlementId, setSelectedSettlementId] = useState("");
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoading(true);
+    setError("");
+    setData(null);
+
+    const params = new URLSearchParams({
+      limit: String(pageSize),
+      offset: String(offset),
+    });
+
+    apiRequest<DoctorSettlementHistory>(
+      `/doctor-sessions/doctors/${doctorId}/settlements?${params}`,
+      { signal: controller.signal },
+    )
+      .then((response) => {
+        if (!controller.signal.aborted) setData(response);
+      })
+      .catch((err: unknown) => {
+        if (!controller.signal.aborted) {
+          setError(
+            err instanceof Error ? err.message : "Could not load settlements.",
+          );
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+
+    return () => controller.abort();
+  }, [doctorId, offset, reload]);
+
+  const showingCurrentPage = data?.pagination.offset === offset;
+  const busy = loading || (!error && !showingCurrentPage);
+
+  return (
+    <section className="panel">
+      <div className="settlement-toolbar">
+        <h3>Settlement history</h3>
+        <button
+          className="secondary-button"
+          disabled={busy}
+          onClick={() => setReload((value) => value + 1)}
+        >
+          {busy ? "Loading…" : "Refresh"}
+        </button>
+      </div>
+
+      {error ? (
+        <p className="error-message" role="alert">{error}</p>
+      ) : busy ? (
+        <p className="empty-state" role="status">Loading settlements…</p>
+      ) : data && data.settlements.length === 0 ? (
+        <p className="empty-state">No settlements on this page.</p>
+      ) : data && (
+        <div className="settlement-table-wrap">
+          <table className="settlement-table">
+            <caption>Recorded settlements for {data.doctor.full_name}</caption>
+            <thead>
+              <tr>
+                <th scope="col">Period</th>
+                <th scope="col">Status</th>
+                <th scope="col">Entitlement</th>
+                <th scope="col">Paid</th>
+                <th scope="col">Deducted</th>
+                <th scope="col">Items</th>
+                <th scope="col">Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {data.settlements.map((settlement) => (
+                <tr key={settlement.id}>
+                  <td>
+                    {settlement.period_start}
+                    {settlement.period_end !== settlement.period_start &&
+                      ` – ${settlement.period_end}`}
+                    <small className="settlement-record-id">
+                      {settlement.id}
+                    </small>
+                  </td>
+                  <td>{settlement.status}</td>
+                  <td>{settlementMoney(settlement.amount_due_minor)}</td>
+                  <td>{settlementMoney(settlement.amount_paid_minor)}</td>
+                  <td>{settlementMoney(settlement.amount_recovered_minor)}</td>
+                  <td>{settlement.item_count}</td>
+                  <td>
+                    <button
+                      className="secondary-button settlement-detail-button"
+                      aria-expanded={selectedSettlementId === settlement.id}
+                      aria-controls="settlement-details"
+                      onClick={() => setSelectedSettlementId(settlement.id)}
+                    >
+                      View details
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      <div className="settlement-pagination">
+        <button
+          className="secondary-button"
+          disabled={busy || offset === 0}
+          onClick={() => setOffset((value) => Math.max(0, value - pageSize))}
+        >
+          Previous
+        </button>
+        <span>Page {Math.floor(offset / pageSize) + 1}</span>
+        <button
+          className="secondary-button"
+          disabled={busy || !!error || !data?.pagination.has_more}
+          onClick={() => {
+            if (data?.pagination.next_offset != null) {
+              setOffset(data.pagination.next_offset);
+            }
+          }}
+        >
+          Next
+        </button>
+      </div>
+      {selectedSettlementId && (
+        <DoctorSettlementDetails
+          key={selectedSettlementId}
+          doctorId={doctorId}
+          settlementId={selectedSettlementId}
+          onClose={() => setSelectedSettlementId("")}
+        />
+      )}
+    </section>
+  );
+}
+
+type DoctorSettlementDetailsResponse = {
+  settlement: {
+    id: string;
+    doctor_name: string;
+    period_start: string;
+    period_end: string;
+    status: string;
+    amount_due_minor: number;
+    amount_paid_minor: number;
+    amount_recovered_minor: number;
+  };
+  items: Array<{
+    id: string;
+    invoice_number: string;
+    description: string;
+    queue_number: number | null;
+    settled_amount_minor: number;
+  }>;
+  payouts: Array<{
+    id: string;
+    amount_minor: number;
+    method: string;
+    reference: string | null;
+    cash_session_id: string | null;
+  }>;
+  deductions: Array<{
+    recovery_id: string;
+    adjustment_id: string;
+    source_settlement_id: string;
+    refund_id: string;
+    amount_minor: number;
+  }>;
+};
+
+function DoctorSettlementDetails({
+  doctorId,
+  settlementId,
+  onClose,
+}: {
+  doctorId: string;
+  settlementId: string;
+  onClose: () => void;
+}) {
+  const [data, setData] =
+    useState<DoctorSettlementDetailsResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [reload, setReload] = useState(0);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoading(true);
+    setError("");
+    setData(null);
+
+    apiRequest<DoctorSettlementDetailsResponse>(
+      `/doctor-sessions/doctors/${doctorId}/settlements/${settlementId}`,
+      { signal: controller.signal },
+    )
+      .then((response) => {
+        if (!controller.signal.aborted) setData(response);
+      })
+      .catch((err: unknown) => {
+        if (!controller.signal.aborted) {
+          setError(
+            err instanceof Error
+              ? err.message
+              : "Could not load settlement details.",
+          );
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+
+    return () => controller.abort();
+  }, [doctorId, settlementId, reload]);
+
+  return (
+    <section
+      id="settlement-details"
+      className="settlement-details"
+      aria-labelledby="settlement-details-heading"
+      aria-busy={loading}
+    >
+      <div className="settlement-toolbar">
+        <h3 id="settlement-details-heading">Settlement details</h3>
+        <button className="secondary-button" onClick={onClose}>
+          Close details
+        </button>
+      </div>
+
+      {loading ? (
+        <p role="status">Loading settlement details…</p>
+      ) : error ? (
+        <>
+          <p className="error-message" role="alert">{error}</p>
+          <button
+            className="secondary-button"
+            onClick={() => setReload((value) => value + 1)}
+          >
+            Retry
+          </button>
+        </>
+      ) : data && (
+        <>
+          <p>
+            <strong>{data.settlement.doctor_name}</strong>
+            {" · "}
+            {data.settlement.period_start}
+            {data.settlement.period_end !== data.settlement.period_start &&
+              ` – ${data.settlement.period_end}`}
+            {" · "}
+            {data.settlement.status}
+          </p>
+          <p className="settlement-record-id">{data.settlement.id}</p>
+
+          <dl className="settlement-amounts">
+            <div>
+              <dt>Entitlement settled</dt>
+              <dd>{settlementMoney(data.settlement.amount_due_minor)}</dd>
+            </div>
+            <div>
+              <dt>Actual payment</dt>
+              <dd>{settlementMoney(data.settlement.amount_paid_minor)}</dd>
+            </div>
+            <div>
+              <dt>Recovered through deductions</dt>
+              <dd>{settlementMoney(data.settlement.amount_recovered_minor)}</dd>
+            </div>
+          </dl>
+
+          <h4>Invoice items</h4>
+          {data.items.length === 0 ? (
+            <p>No invoice items are linked to this settlement.</p>
+          ) : (
+            <div className="settlement-table-wrap">
+              <table className="settlement-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Invoice</th>
+                    <th scope="col">Service</th>
+                    <th scope="col">Queue</th>
+                    <th scope="col">Settled amount</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.items.map((item) => (
+                    <tr key={item.id}>
+                      <td>{item.invoice_number}</td>
+                      <td>{item.description}</td>
+                      <td>{item.queue_number ?? "—"}</td>
+                      <td>{settlementMoney(item.settled_amount_minor)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          <h4>Payments</h4>
+          {data.payouts.length === 0 ? (
+            <p>No payment was recorded for this settlement.</p>
+          ) : (
+            <div className="settlement-table-wrap">
+              <table className="settlement-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Method</th>
+                    <th scope="col">Reference</th>
+                    <th scope="col">Amount</th>
+                    <th scope="col">Cash drawer</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.payouts.map((payout) => (
+                    <tr key={payout.id}>
+                      <td>{statusLabel(payout.method)}</td>
+                      <td>{payout.reference ?? "—"}</td>
+                      <td>{settlementMoney(payout.amount_minor)}</td>
+                      <td className="settlement-reference">
+                        {payout.cash_session_id ?? "—"}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          <h4>Deductions applied to this settlement</h4>
+          {data.deductions.length === 0 ? (
+            <p>No deductions were applied.</p>
+          ) : (
+            <ul className="settlement-deductions">
+              {data.deductions.map((deduction) => (
+                <li key={`${deduction.recovery_id}-${deduction.adjustment_id}`}>
+                  <strong>{settlementMoney(deduction.amount_minor)}</strong>
+                  <dl>
+                    <dt>Adjustment</dt>
+                    <dd>{deduction.adjustment_id}</dd>
+                    <dt>Original settlement</dt>
+                    <dd>{deduction.source_settlement_id}</dd>
+                    <dt>Patient refund</dt>
+                    <dd>{deduction.refund_id}</dd>
+                  </dl>
+                </li>
+              ))}
+            </ul>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
+type DoctorAdjustmentBalanceResponse = {
+  doctor_id: string;
+  adjustments: Array<{
+    adjustment_id: string;
+    settlement_id: string;
+    refund_id: string;
+    adjustment_minor: number;
+    recovered_minor: number;
+    remaining_minor: number;
+    status: "PENDING" | "APPLIED" | "CANCELLED";
+  }>;
+  outstanding_adjustment_minor: number;
+};
+
+function DoctorAdjustmentBalancePanel({
+  doctorId,
+  actorId,
+}: {
+  doctorId: string;
+  actorId: string;
+}) {
+  const [data, setData] =
+    useState<DoctorAdjustmentBalanceResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [reload, setReload] = useState(0);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoading(true);
+    setError("");
+    setData(null);
+
+    apiRequest<DoctorAdjustmentBalanceResponse>(
+      `/doctor-sessions/doctors/${doctorId}/adjustment-balance`,
+      { signal: controller.signal },
+    )
+      .then((response) => {
+        if (!controller.signal.aborted) setData(response);
+      })
+      .catch((err: unknown) => {
+        if (!controller.signal.aborted) {
+          setError(
+            err instanceof Error
+              ? err.message
+              : "Could not load adjustment balances.",
+          );
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+
+    return () => controller.abort();
+  }, [doctorId, reload]);
+
+  return (
+    <section className="panel" aria-busy={loading}>
+      <div className="settlement-toolbar">
+        <div className="panel-heading">
+          <h3>Refund adjustments</h3>
+          <p>Doctor entitlement reductions and their recovery balances.</p>
+        </div>
+        <button
+          className="secondary-button"
+          disabled={loading}
+          onClick={() => setReload((value) => value + 1)}
+        >
+          {loading ? "Loading…" : "Refresh adjustments"}
+        </button>
+      </div>
+
+      {loading ? (
+        <p role="status">Loading adjustments…</p>
+      ) : error ? (
+        <p className="error-message" role="alert">{error}</p>
+      ) : data && (
+        <>
+          <dl className="settlement-amounts">
+            <div>
+              <dt>Outstanding recovery</dt>
+              <dd>{settlementMoney(data.outstanding_adjustment_minor)}</dd>
+            </div>
+          </dl>
+
+          <DoctorAdjustmentRepaymentForm
+            doctorId={doctorId}
+            actorId={actorId}
+            adjustments={data.adjustments}
+            onRecorded={() => setReload((value) => value + 1)}
+          />
+
+          {data.adjustments.length === 0 ? (
+            <p className="empty-state">No refund adjustments for this doctor.</p>
+          ) : (
+            <div className="settlement-table-wrap">
+              <table className="settlement-table">
+                <caption>Adjustment history for the selected doctor</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Adjustment</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Original amount</th>
+                    <th scope="col">Recovered</th>
+                    <th scope="col">Remaining</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.adjustments.map((adjustment) => (
+                    <tr key={adjustment.adjustment_id}>
+                      <td className="settlement-reference">
+                        {adjustment.adjustment_id}
+                        <small className="settlement-record-id">
+                          Refund {adjustment.refund_id}
+                        </small>
+                      </td>
+                      <td>{adjustment.status}</td>
+                      <td>{settlementMoney(adjustment.adjustment_minor)}</td>
+                      <td>{settlementMoney(adjustment.recovered_minor)}</td>
+                      <td>{settlementMoney(adjustment.remaining_minor)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
+type DoctorRepaymentRequest = {
+  request_key: string;
+  adjustment_id: string;
+  amount_minor: number;
+  method: "CASH" | "BANK_TRANSFER" | "QR";
+  reference: string;
+};
+
+function DoctorAdjustmentRepaymentForm({
+  doctorId,
+  actorId,
+  adjustments,
+  onRecorded,
+}: {
+  doctorId: string;
+  actorId: string;
+  adjustments: DoctorAdjustmentBalanceResponse["adjustments"];
+  onRecorded: () => void;
+}) {
+  const storageKey = `pos-doctor-repayment:${actorId}:${doctorId}`;
+  const [pending, setPending] = useState<DoctorRepaymentRequest | null>(null);
+  const [ready, setReady] = useState(false);
+  const [storageError, setStorageError] = useState("");
+  const [adjustmentId, setAdjustmentId] = useState("");
+  const [amount, setAmount] = useState("");
+  const [method, setMethod] =
+    useState<DoctorRepaymentRequest["method"]>("BANK_TRANSFER");
+  const [reference, setReference] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const inFlight = useRef(false);
+
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem(storageKey);
+
+      if (saved) {
+        const request = JSON.parse(saved) as DoctorRepaymentRequest;
+
+        if (
+          typeof request.request_key !== "string" ||
+          typeof request.adjustment_id !== "string" ||
+          !Number.isSafeInteger(request.amount_minor) ||
+          request.amount_minor <= 0 ||
+          !["CASH", "BANK_TRANSFER", "QR"].includes(request.method) ||
+          typeof request.reference !== "string" ||
+          !request.reference.trim()
+        ) {
+          throw new Error("Invalid saved repayment.");
+        }
+
+        setPending(request);
+      }
+    } catch {
+      setStorageError(
+        "The saved repayment could not be read. Resolve it before recording another repayment for this doctor.",
+      );
+    } finally {
+      setReady(true);
+    }
+  }, [storageKey]);
+
+  const eligible = adjustments.filter(
+    (adjustment) =>
+      adjustment.status === "PENDING" && adjustment.remaining_minor > 0,
+  );
+  const selected = eligible.find(
+    (adjustment) => adjustment.adjustment_id === adjustmentId,
+  );
+
+  async function sendRepayment(request: DoctorRepaymentRequest) {
+    if (inFlight.current) return;
+
+    inFlight.current = true;
+    setSaving(true);
+    setError("");
+
+    try {
+      await apiRequest<{ recovery: { id: string }; replayed: boolean }>(
+        `/doctor-sessions/doctors/${doctorId}/adjustment-repayments`,
+        {
+          method: "POST",
+          body: JSON.stringify(request),
+        },
+      );
+
+      localStorage.removeItem(storageKey);
+      setPending(null);
+      setAmount("");
+      setReference("");
+      setAdjustmentId("");
+      onRecorded();
+    } catch (err) {
+      if (
+        err instanceof ApiRequestError &&
+        err.status === 409 &&
+        err.code === "CASH_SESSION_REQUIRED"
+      ) {
+        try {
+          localStorage.removeItem(storageKey);
+        } catch {
+          setError(
+            "The server rejected this repayment because no drawer is open. " +
+            "The saved request could not be cleared. Retry after opening a drawer.",
+          );
+          return;
+        }
+
+        setPending(null);
+        setAdjustmentId(request.adjustment_id);
+        setAmount((request.amount_minor / 100).toFixed(2));
+        setMethod(request.method);
+        setReference(request.reference);
+        setError(
+          "No repayment was recorded because no cash drawer is open. " +
+          "Open a drawer or correct the payment method, then submit again.",
+        );
+        return;
+      }
+
+      setError(
+        `${err instanceof Error ? err.message : "Could not confirm repayment."} ` +
+        "The saved request is retained. Retry it to confirm the result.",
+      );
+    } finally {
+      inFlight.current = false;
+      setSaving(false);
+    }
+  }
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (inFlight.current || pending) return;
+
+    const text = amount.trim();
+    if (!/^\d+(\.\d{1,2})?$/.test(text)) {
+      setError("Enter an amount with at most two decimal places.");
+      return;
+    }
+
+    const [whole, fraction = ""] = text.split(".");
+    const amountMinor = Number(whole) * 100 + Number(fraction.padEnd(2, "0"));
+
+    if (
+      !Number.isSafeInteger(amountMinor) ||
+      amountMinor <= 0 ||
+      !selected ||
+      amountMinor > selected.remaining_minor
+    ) {
+      setError("Enter a positive amount within the selected adjustment's remaining balance.");
+      return;
+    }
+
+    try {
+      const request: DoctorRepaymentRequest = {
+        request_key: crypto.randomUUID(),
+        adjustment_id: selected.adjustment_id,
+        amount_minor: amountMinor,
+        method,
+        reference: reference.trim(),
+      };
+
+      localStorage.setItem(storageKey, JSON.stringify(request));
+      setPending(request);
+      void sendRepayment(request);
+    } catch {
+      setError("Could not save the repayment request in this browser. No request was sent.");
+    }
+  }
+
+  if (!ready) return <p role="status">Checking saved repayments…</p>;
+
+  if (storageError) {
+    return <p className="error-message" role="alert">{storageError}</p>;
+  }
+
+  if (pending) {
+    return (
+      <div className="booking-form">
+        <h4>Repayment awaiting confirmation</h4>
+        <p>
+          {settlementMoney(pending.amount_minor)}
+          {" · "}{statusLabel(pending.method)}
+          {" · "}{pending.reference}
+        </p>
+        <p className="settlement-record-id">
+          Adjustment {pending.adjustment_id}
+        </p>
+        <p>
+          Retry this saved request to confirm its result. The same request key
+          prevents a second recovery.
+        </p>
+        {error && <p className="error-message" role="alert">{error}</p>}
+        <button
+          type="button"
+          className="primary-action"
+          disabled={saving}
+          onClick={() => void sendRepayment(pending)}
+        >
+          {saving ? "Confirming…" : "Retry saved repayment"}
+        </button>
+      </div>
+    );
+  }
+
+  if (eligible.length === 0) return null;
+
+  return (
+    <form className="booking-form" onSubmit={submit}>
+      <h4>Record money received from the doctor</h4>
+
+      <div className="field">
+        <label htmlFor="repayment-adjustment">Adjustment</label>
+        <select
+          id="repayment-adjustment"
+          value={adjustmentId}
+          onChange={(event) => {
+            setAdjustmentId(event.target.value);
+            setAmount("");
+            setError("");
+          }}
+          required
+        >
+          <option value="">Select an adjustment</option>
+          {eligible.map((adjustment) => (
+            <option
+              key={adjustment.adjustment_id}
+              value={adjustment.adjustment_id}
+            >
+              {adjustment.adjustment_id} — remaining{" "}
+              {settlementMoney(adjustment.remaining_minor)}
+            </option>
+          ))}
+        </select>
+      </div>
+
+      <div className="filter-grid">
+        <div className="field">
+          <label htmlFor="repayment-amount">Amount received (LKR)</label>
+          <input
+            id="repayment-amount"
+            type="text"
+            inputMode="decimal"
+            value={amount}
+            onChange={(event) => setAmount(event.target.value)}
+            placeholder="2.00"
+            required
+          />
+        </div>
+
+        <div className="field">
+          <label htmlFor="repayment-method">Method</label>
+          <select
+            id="repayment-method"
+            value={method}
+            onChange={(event) =>
+              setMethod(event.target.value as DoctorRepaymentRequest["method"])
+            }
+          >
+            <option value="BANK_TRANSFER">Bank transfer</option>
+            <option value="CASH">Cash</option>
+            <option value="QR">QR</option>
+          </select>
+        </div>
+      </div>
+
+      <div className="field">
+        <label htmlFor="repayment-reference">Reference</label>
+        <input
+          id="repayment-reference"
+          value={reference}
+          onChange={(event) => setReference(event.target.value)}
+          maxLength={200}
+          required
+        />
+      </div>
+
+      {error && <p className="error-message" role="alert">{error}</p>}
+
+      <button className="primary-action" type="submit" disabled={saving}>
+        {saving ? "Recording…" : "Record repayment"}
+      </button>
+    </form>
+  );
+}
+
+type SettlementDoctorSession = {
+  id: string;
+  session_date: string;
+  start_time: string;
+  end_time: string;
+  status: string;
+  appointment_count: number;
+};
+
+function DoctorSessionSettlementPanel({
+  doctorId,
+  actorId,
+  onRecorded,
+}: {
+  doctorId: string;
+  actorId: string;
+  onRecorded: () => void;
+}) {
+  const [date, setDate] = useState(localDateString());
+  const [sessions, setSessions] = useState<SettlementDoctorSession[]>([]);
+  const [sessionId, setSessionId] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [reload, setReload] = useState(0);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setSessions([]);
+    setSessionId("");
+    setError("");
+
+    if (!date) {
+      setLoading(false);
+      return () => controller.abort();
+    }
+
+    setLoading(true);
+
+    const params = new URLSearchParams({ doctorId, date });
+
+    apiRequest<{ sessions: SettlementDoctorSession[] }>(
+      `/doctor-sessions?${params}`,
+      { signal: controller.signal },
+    )
+      .then((response) => {
+        if (controller.signal.aborted) return;
+
+        setSessions(response.sessions);
+        setSessionId(
+          response.sessions.find((session) => session.status === "COMPLETED")
+            ?.id ?? "",
+        );
+      })
+      .catch((err: unknown) => {
+        if (!controller.signal.aborted) {
+          setError(
+            err instanceof Error ? err.message : "Could not load sessions.",
+          );
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+
+    return () => controller.abort();
+  }, [doctorId, date, reload]);
+
+  const selected = sessions.find((session) => session.id === sessionId);
+
+  return (
+    <section className="panel" aria-busy={loading}>
+      <div className="settlement-toolbar">
+        <div className="panel-heading">
+          <h3>Settle a doctor session</h3>
+          <p>Select a date and completed session.</p>
+        </div>
+        <button
+          className="secondary-button"
+          disabled={loading || !date}
+          onClick={() => setReload((value) => value + 1)}
+        >
+          Refresh sessions
+        </button>
+      </div>
+
+      <div className="filter-grid">
+        <div className="field">
+          <label htmlFor="settlement-session-date">Session date</label>
+          <input
+            id="settlement-session-date"
+            type="date"
+            value={date}
+            onChange={(event) => {
+              setDate(event.target.value);
+              setSessionId("");
+              setSessions([]);
+            }}
+          />
+        </div>
+
+        <div className="field">
+          <label htmlFor="settlement-session">Session</label>
+          <select
+            id="settlement-session"
+            value={sessionId}
+            disabled={loading || !date || sessions.length === 0}
+            onChange={(event) => setSessionId(event.target.value)}
+          >
+            <option value="">Select a completed session</option>
+            {sessions.map((session) => (
+              <option
+                key={session.id}
+                value={session.id}
+                disabled={session.status !== "COMPLETED"}
+              >
+                {session.start_time}–{session.end_time}
+                {" · "}{session.status}
+                {" · "}{session.appointment_count} appointments
+              </option>
+            ))}
+          </select>
+        </div>
+      </div>
+
+      {error ? (
+        <p className="error-message" role="alert">{error}</p>
+      ) : loading ? (
+        <p role="status">Loading sessions…</p>
+      ) : !date ? (
+        <p className="empty-state">Choose a session date.</p>
+      ) : sessions.length === 0 ? (
+        <p className="empty-state">No doctor sessions for this date.</p>
+      ) : !selected ? (
+        <p className="empty-state">
+          Select a completed session. Other session statuses cannot be settled.
+        </p>
+      ) : (
+        <div>
+          <p className="settlement-record-id">
+            Selected session {selected.id}
+          </p>
+          <DoctorSessionSettlementPreview
+            key={selected.id}
+            sessionId={selected.id}
+            doctorId={doctorId}
+            actorId={actorId}
+            onRecorded={onRecorded}
+          />
+        </div>
+      )}
+    </section>
+  );
+}
+
+type DoctorSessionPreviewResponse = {
+  session: {
+    id: string;
+    doctor_id: string;
+    session_date: string;
+    status: string;
+  };
+  unsettled_items: SessionPreviewItem[];
+  already_settled_items: SessionPreviewItem[];
+  unsettled_entitlement_minor: number;
+  unlinked_appointments: Array<{
+    id: string;
+    queue_number: number;
+    status: string;
+  }>;
+  unresolved_refund_item_ids: string[];
+  review_required: boolean;
+  ready_for_payout: boolean;
+};
+
+type SessionPreviewItem = {
+  invoice_item_id: string;
+  invoice_number: string;
+  queue_number: number;
+  doctor_fee_minor: number;
+  provider_reduction_minor: number;
+  entitlement_minor: number;
+  settled_amount_minor: number | null;
+};
+
+function DoctorSessionSettlementPreview({
+  sessionId,
+  doctorId,
+  actorId,
+  onRecorded,
+}: {
+  sessionId: string;
+  doctorId: string;
+  actorId: string;
+  onRecorded: () => void;
+}) {
+  const [data, setData] =
+    useState<DoctorSessionPreviewResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [reload, setReload] = useState(0);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoading(true);
+    setError("");
+    setData(null);
+
+    apiRequest<DoctorSessionPreviewResponse>(
+      `/doctor-sessions/${sessionId}/settlement-preview`,
+      { signal: controller.signal },
+    )
+      .then((response) => {
+        if (!controller.signal.aborted) setData(response);
+      })
+      .catch((err: unknown) => {
+        if (!controller.signal.aborted) {
+          setError(
+            err instanceof Error
+              ? err.message
+              : "Could not load settlement preview.",
+          );
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+
+    return () => controller.abort();
+  }, [sessionId, reload]);
+
+  return (
+    <section className="settlement-details" aria-busy={loading}>
+      <div className="settlement-toolbar">
+        <h3>Session settlement preview</h3>
+        <button
+          className="secondary-button"
+          disabled={loading}
+          onClick={() => setReload((value) => value + 1)}
+        >
+          Refresh preview
+        </button>
+      </div>
+
+      {loading ? (
+        <p role="status">Loading preview…</p>
+      ) : error ? (
+        <p className="error-message" role="alert">{error}</p>
+      ) : data && (
+        <>
+          <dl className="settlement-amounts">
+            <div>
+              <dt>Unsettled entitlement</dt>
+              <dd>{settlementMoney(data.unsettled_entitlement_minor)}</dd>
+            </div>
+            <div>
+              <dt>Unsettled invoice items</dt>
+              <dd>{data.unsettled_items.length}</dd>
+            </div>
+            <div>
+              <dt>Already-settled invoice items</dt>
+              <dd>{data.already_settled_items.length}</dd>
+            </div>
+          </dl>
+
+          <p role="status">
+            {data.review_required
+              ? "Review is required before recording a settlement."
+              : data.ready_for_payout
+                ? "This session has entitlement available to settle."
+                : "This session has no payable unsettled entitlement."}
+          </p>
+
+          {data.unlinked_appointments.length > 0 && (
+            <div className="notice">
+              <strong>Appointments require session assignment</strong>
+              <ul>
+                {data.unlinked_appointments.map((appointment) => (
+                  <li key={appointment.id}>
+                    Queue {appointment.queue_number}
+                    {" · "}{statusLabel(appointment.status)}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {data.unresolved_refund_item_ids.length > 0 && (
+            <div className="notice">
+              <strong>Refund provider allocations require review</strong>
+              <ul>
+                {data.unresolved_refund_item_ids.map((itemId) => (
+                  <li key={itemId} className="settlement-reference">
+                    Invoice item {itemId}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          <h4>Unsettled invoice items</h4>
+          <SessionPreviewItemsTable items={data.unsettled_items} />
+
+          <h4>Already-settled invoice items</h4>
+          <SessionPreviewItemsTable items={data.already_settled_items} />
+        </>
+      )}
+      <DoctorSessionPayoutForm
+        doctorId={doctorId}
+        actorId={actorId}
+        sessionId={sessionId}
+        preview={loading || error ? null : data}
+        onRecorded={() => {
+          setReload((value) => value + 1);
+          onRecorded();
+        }}
+      />
+    </section>
+  );
+}
+
+function SessionPreviewItemsTable({
+  items,
+}: {
+  items: SessionPreviewItem[];
+}) {
+  if (items.length === 0) {
+    return <p>No invoice items in this group.</p>;
+  }
+
+  return (
+    <div className="settlement-table-wrap">
+      <table className="settlement-table">
+        <thead>
+          <tr>
+            <th scope="col">Invoice</th>
+            <th scope="col">Queue</th>
+            <th scope="col">Doctor fee</th>
+            <th scope="col">Refund reductions</th>
+            <th scope="col">Current entitlement</th>
+            <th scope="col">Previously settled</th>
+          </tr>
+        </thead>
+        <tbody>
+          {items.map((item) => (
+            <tr key={item.invoice_item_id}>
+              <td className="settlement-reference">{item.invoice_number}</td>
+              <td>{item.queue_number}</td>
+              <td>{settlementMoney(item.doctor_fee_minor)}</td>
+              <td>{settlementMoney(item.provider_reduction_minor)}</td>
+              <td>{settlementMoney(item.entitlement_minor)}</td>
+              <td>
+                {item.settled_amount_minor === null
+                  ? "—"
+                  : settlementMoney(item.settled_amount_minor)}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+type DoctorSessionPayoutRequest = {
+  request_key: string;
+  expected_amount_minor: number;
+  method: "BANK_TRANSFER" | "CASH" | "QR";
+  reference: string;
+  deductions: Array<{
+    adjustment_id: string;
+    amount_minor: number;
+  }>;
+};
+
+function payoutInputMinor(value: string): number | null {
+  const text = value.trim();
+  if (!/^\d+(\.\d{1,2})?$/.test(text)) return null;
+
+  const [whole, fraction = ""] = text.split(".");
+  const minor = Number(whole) * 100 + Number(fraction.padEnd(2, "0"));
+
+  return Number.isSafeInteger(minor) && minor >= 0 ? minor : null;
+}
+
+function isSavedDoctorPayout(
+  value: unknown,
+): value is DoctorSessionPayoutRequest {
+  if (!value || typeof value !== "object") return false;
+
+  const request = value as DoctorSessionPayoutRequest;
+  if (
+    typeof request.request_key !== "string" ||
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+      request.request_key,
+    ) ||
+    !Number.isSafeInteger(request.expected_amount_minor) ||
+    request.expected_amount_minor <= 0 ||
+    !["BANK_TRANSFER", "CASH", "QR"].includes(request.method) ||
+    typeof request.reference !== "string" ||
+    !request.reference.trim() ||
+    request.reference.length > 200 ||
+    !Array.isArray(request.deductions) ||
+    request.deductions.length > 100
+  ) {
+    return false;
+  }
+
+  const ids = new Set<string>();
+  let total = 0;
+
+  for (const deduction of request.deductions) {
+    if (
+      !deduction ||
+      typeof deduction.adjustment_id !== "string" ||
+      !deduction.adjustment_id ||
+      ids.has(deduction.adjustment_id) ||
+      !Number.isSafeInteger(deduction.amount_minor) ||
+      deduction.amount_minor <= 0
+    ) {
+      return false;
+    }
+
+    ids.add(deduction.adjustment_id);
+    total += deduction.amount_minor;
+    if (!Number.isSafeInteger(total)) return false;
+  }
+
+  return total <= request.expected_amount_minor;
+}
+
+function DoctorSessionPayoutForm({
+  doctorId,
+  actorId,
+  sessionId,
+  preview,
+  onRecorded,
+}: {
+  doctorId: string;
+  actorId: string;
+  sessionId: string;
+  preview: DoctorSessionPreviewResponse | null;
+  onRecorded: () => void;
+}) {
+  const storageKey = `pos-doctor-payout:${actorId}:${doctorId}:${sessionId}`;
+
+  const [pending, setPending] =
+    useState<DoctorSessionPayoutRequest | null>(null);
+  const [ready, setReady] = useState(false);
+  const [storageError, setStorageError] = useState("");
+  const [balances, setBalances] =
+    useState<DoctorAdjustmentBalanceResponse | null>(null);
+  const [balanceError, setBalanceError] = useState("");
+  const [balanceReload, setBalanceReload] = useState(0);
+  const [amounts, setAmounts] = useState<Record<string, string>>({});
+  const [method, setMethod] =
+    useState<DoctorSessionPayoutRequest["method"]>("BANK_TRANSFER");
+  const [reference, setReference] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [receipt, setReceipt] = useState("");
+  const inFlight = useRef(false);
+
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem(storageKey);
+
+      if (saved) {
+        const request: unknown = JSON.parse(saved);
+        if (!isSavedDoctorPayout(request)) {
+          throw new Error("Invalid saved payout.");
+        }
+        setPending(request);
+      }
+    } catch {
+      setStorageError(
+        "The saved payout could not be read. Resolve it before recording another payout for this session.",
+      );
+    } finally {
+      setReady(true);
+    }
+  }, [storageKey]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setBalances(null);
+    setBalanceError("");
+
+    apiRequest<DoctorAdjustmentBalanceResponse>(
+      `/doctor-sessions/doctors/${doctorId}/adjustment-balance`,
+      { signal: controller.signal },
+    )
+      .then((response) => {
+        if (!controller.signal.aborted) setBalances(response);
+      })
+      .catch((err: unknown) => {
+        if (!controller.signal.aborted) {
+          setBalanceError(
+            err instanceof Error
+              ? err.message
+              : "Could not load deduction balances.",
+          );
+        }
+      });
+
+    return () => controller.abort();
+  }, [doctorId, balanceReload]);
+
+  const eligible = balances?.adjustments.filter(
+    (adjustment) =>
+      adjustment.status === "PENDING" && adjustment.remaining_minor > 0,
+  ) ?? [];
+
+  const gross = preview?.unsettled_entitlement_minor ?? 0;
+  const deductions: DoctorSessionPayoutRequest["deductions"] = [];
+  let deductionError = "";
+
+  for (const adjustment of eligible) {
+    const text = amounts[adjustment.adjustment_id]?.trim() ?? "";
+    if (!text) continue;
+
+    const amountMinor = payoutInputMinor(text);
+
+    if (
+      amountMinor === null ||
+      amountMinor > adjustment.remaining_minor
+    ) {
+      deductionError =
+        "Each deduction must be within its remaining balance and use at most two decimal places.";
+      break;
+    }
+
+    if (amountMinor > 0) {
+      deductions.push({
+        adjustment_id: adjustment.adjustment_id,
+        amount_minor: amountMinor,
+      });
+    }
+  }
+
+  const deducted = deductions.reduce(
+    (total, deduction) => total + deduction.amount_minor,
+    0,
+  );
+
+  if (
+    !Number.isSafeInteger(deducted) ||
+    deducted > gross ||
+    deductions.length > 100
+  ) {
+    deductionError = "Total deductions cannot exceed the entitlement.";
+  }
+
+  async function sendPayout(request: DoctorSessionPayoutRequest) {
+    if (inFlight.current) return;
+
+    inFlight.current = true;
+    setSaving(true);
+    setError("");
+
+    let confirmed = false;
+
+    try {
+      const response = await apiRequest<{
+        settlement: {
+          settlement_id: string;
+          doctor_session_id: string;
+          gross_amount_minor: number;
+          recovered_amount_minor: number;
+        };
+        replayed: boolean;
+      }>(`/doctor-sessions/${sessionId}/payouts`, {
+        method: "POST",
+        body: JSON.stringify(request),
+      });
+
+      const expectedRecovered = request.deductions.reduce(
+        (total, deduction) => total + deduction.amount_minor,
+        0,
+      );
+
+      if (
+        !response.settlement?.settlement_id ||
+        response.settlement.doctor_session_id !== sessionId ||
+        response.settlement.gross_amount_minor !==
+          request.expected_amount_minor ||
+        response.settlement.recovered_amount_minor !== expectedRecovered ||
+        typeof response.replayed !== "boolean"
+      ) {
+        throw new Error("The server response could not be verified.");
+      }
+
+      confirmed = true;
+      setReceipt(
+        `Settlement ${response.settlement.settlement_id} confirmed. ` +
+        `Payment ${settlementMoney(
+          request.expected_amount_minor - expectedRecovered,
+        )}; deductions ${settlementMoney(expectedRecovered)}.`,
+      );
+
+      localStorage.removeItem(storageKey);
+      setPending(null);
+      setAmounts({});
+      setReference("");
+    } catch (err) {
+      setError(
+        `${err instanceof Error ? err.message : "Could not confirm payout."} ` +
+        "The saved request is retained. Retry the same request to confirm its result.",
+      );
+    } finally {
+      inFlight.current = false;
+      setSaving(false);
+    }
+
+    if (confirmed) {
+      setBalanceReload((value) => value + 1);
+      onRecorded();
+    }
+  }
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (inFlight.current || pending || receipt) return;
+
+    if (
+      !preview ||
+      preview.session.id !== sessionId ||
+      preview.session.doctor_id !== doctorId ||
+      preview.session.status !== "COMPLETED" ||
+      preview.review_required ||
+      !preview.ready_for_payout ||
+      !Number.isSafeInteger(gross) ||
+      gross <= 0 ||
+      !balances ||
+      balances.doctor_id !== doctorId ||
+      deductionError
+    ) {
+      setError(deductionError || "Refresh the preview and deduction balances.");
+      return;
+    }
+
+    if (!reference.trim()) {
+      setError("Enter a payment or settlement reference.");
+      return;
+    }
+
+    try {
+      // Another mounted copy may already have saved this session's request.
+      const existing = localStorage.getItem(storageKey);
+      if (existing) {
+        const saved: unknown = JSON.parse(existing);
+        if (!isSavedDoctorPayout(saved)) {
+          throw new Error("Invalid saved payout.");
+        }
+        setPending(saved);
+        setError("A saved payout exists. Retry it to confirm its result.");
+        return;
+      }
+
+      const request: DoctorSessionPayoutRequest = {
+        request_key: crypto.randomUUID(),
+        expected_amount_minor: gross,
+        method,
+        reference: reference.trim(),
+        deductions: [...deductions].sort((a, b) =>
+          a.adjustment_id.localeCompare(b.adjustment_id),
+        ),
+      };
+
+      localStorage.setItem(storageKey, JSON.stringify(request));
+      setPending(request);
+      void sendPayout(request);
+    } catch {
+      setStorageError(
+        "The payout request could not be safely saved or read. No new request was sent.",
+      );
+    }
+  }
+
+  if (!ready) return <p role="status">Checking saved payouts…</p>;
+
+  if (storageError) {
+    return <p className="error-message" role="alert">{storageError}</p>;
+  }
+
+  if (pending) {
+    const recovered = pending.deductions.reduce(
+      (total, deduction) => total + deduction.amount_minor,
+      0,
+    );
+
+    return (
+      <div className="booking-form">
+        <h4>Payout awaiting confirmation</h4>
+        <p>Entitlement {settlementMoney(pending.expected_amount_minor)}</p>
+        <p>Deductions {settlementMoney(recovered)}</p>
+        <p>
+          Payment {settlementMoney(pending.expected_amount_minor - recovered)}
+          {" · "}{statusLabel(pending.method)}
+          {" · "}{pending.reference}
+        </p>
+        <p className="settlement-record-id">Session {sessionId}</p>
+        <p>
+          Retry this saved request to confirm its result. Its original request
+          key is reused to prevent a second settlement.
+        </p>
+        {receipt && <p role="status">{receipt}</p>}
+        {error && <p className="error-message" role="alert">{error}</p>}
+        <button
+          type="button"
+          className="primary-action"
+          disabled={saving}
+          onClick={() => void sendPayout(pending)}
+        >
+          {saving ? "Confirming…" : "Retry saved payout"}
+        </button>
+      </div>
+    );
+  }
+
+  if (receipt) {
+    return <p className="success-message" role="status">{receipt}</p>;
+  }
+
+  if (!preview?.ready_for_payout || preview.review_required) return null;
+
+  return (
+    <form className="booking-form" onSubmit={submit}>
+      <h4>Record doctor settlement</h4>
+
+      <div className="settlement-toolbar">
+        <p>Enter only the deductions you want to apply to this settlement.</p>
+        <button
+          type="button"
+          className="secondary-button"
+          onClick={() => {
+            setBalances(null);
+            setAmounts({});
+            setBalanceReload((value) => value + 1);
+          }}
+        >
+          Refresh deduction balances
+        </button>
+      </div>
+
+      {balanceError ? (
+        <p className="error-message" role="alert">{balanceError}</p>
+      ) : !balances ? (
+        <p role="status">Loading deduction balances…</p>
+      ) : eligible.length === 0 ? (
+        <p>No outstanding adjustments are available for deduction.</p>
+      ) : eligible.map((adjustment) => (
+        <div className="field" key={adjustment.adjustment_id}>
+          <label htmlFor={`payout-deduction-${adjustment.adjustment_id}`}>
+            Adjustment {adjustment.adjustment_id}
+            {" — remaining "}{settlementMoney(adjustment.remaining_minor)}
+          </label>
+          <input
+            id={`payout-deduction-${adjustment.adjustment_id}`}
+            type="text"
+            inputMode="decimal"
+            placeholder="0.00"
+            value={amounts[adjustment.adjustment_id] ?? ""}
+            onChange={(event) => {
+              setAmounts((current) => ({
+                ...current,
+                [adjustment.adjustment_id]: event.target.value,
+              }));
+              setError("");
+            }}
+          />
+        </div>
+      ))}
+
+      <dl className="settlement-amounts">
+        <div>
+          <dt>Entitlement to settle</dt>
+          <dd>{settlementMoney(gross)}</dd>
+        </div>
+        <div>
+          <dt>Adjustment deductions</dt>
+          <dd>{deductionError ? "Check amounts" : settlementMoney(deducted)}</dd>
+        </div>
+        <div>
+          <dt>Payment to doctor</dt>
+          <dd>{deductionError ? "Check amounts" : settlementMoney(gross - deducted)}</dd>
+        </div>
+      </dl>
+
+      {!deductionError && gross === deducted && (
+        <p>The deductions cover the entitlement. No payment will be recorded.</p>
+      )}
+
+      <div className="field">
+        <label htmlFor="session-payout-method">Payment method</label>
+        <select
+          id="session-payout-method"
+          value={method}
+          onChange={(event) =>
+            setMethod(event.target.value as DoctorSessionPayoutRequest["method"])
+          }
+        >
+          <option value="BANK_TRANSFER">Bank transfer</option>
+          <option value="CASH">Cash</option>
+          <option value="QR">QR</option>
+        </select>
+      </div>
+
+      <div className="field">
+        <label htmlFor="session-payout-reference">Settlement reference</label>
+        <input
+          id="session-payout-reference"
+          value={reference}
+          onChange={(event) => setReference(event.target.value)}
+          maxLength={200}
+          required
+        />
+      </div>
+
+      {(deductionError || error) && (
+        <p className="error-message" role="alert">
+          {deductionError || error}
+        </p>
+      )}
+
+      <button
+        type="submit"
+        className="primary-action"
+        disabled={saving || !balances || !!balanceError || !!deductionError}
+      >
+        {saving ? "Recording…" : "Record settlement"}
+      </button>
+    </form>
   );
 }

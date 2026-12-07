@@ -1878,6 +1878,7 @@ router.post(
             ok: false,
             status: 409,
             error: "A cash session must be open before accepting a doctor repayment in cash.",
+            code: "CASH_SESSION_REQUIRED" as const,
           } as const;
         }
 
@@ -1947,7 +1948,10 @@ router.post(
     const result = recordRepayment.immediate();
 
     if (!result.ok) {
-      res.status(result.status).json({ error: result.error });
+      res.status(result.status).json({
+        error: result.error,
+        ...("code" in result ? { code: result.code } : {}),
+      });
       return;
     }
 

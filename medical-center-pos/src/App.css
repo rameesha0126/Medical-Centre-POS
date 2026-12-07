@@ -1098,3 +1098,164 @@ button {
     gap: 8px;
   }
 }
+
+.settlements-page {
+  display: grid;
+  gap: 18px;
+}
+
+.settlement-toolbar,
+.settlement-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.settlement-toolbar {
+  margin-bottom: 18px;
+}
+
+.settlement-toolbar .secondary-button,
+.settlement-pagination .secondary-button {
+  margin-top: 0;
+}
+
+.settlement-table-wrap {
+  overflow-x: auto;
+}
+
+.settlement-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.settlement-table caption {
+  padding-bottom: 12px;
+  text-align: left;
+  color: #637681;
+}
+
+.settlement-table th,
+.settlement-table td {
+  padding: 13px 10px;
+  border-bottom: 1px solid #edf1f3;
+  text-align: left;
+  vertical-align: top;
+}
+
+.settlement-table th {
+  color: #637681;
+  background: #f7fafb;
+}
+
+.settlement-table td:nth-child(n + 3) {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.settlement-record-id {
+  display: block;
+  margin-top: 5px;
+  color: #72828d;
+  overflow-wrap: anywhere;
+}
+
+.settlement-pagination {
+  margin-top: 18px;
+  font-size: 12px;
+}
+
+.settlements-page button:focus-visible {
+  outline: 2px solid #16857c;
+  outline-offset: 2px;
+}
+
+.settlement-detail-button {
+  margin-top: 0;
+  white-space: nowrap;
+}
+
+.settlement-details {
+  margin-top: 24px;
+  padding-top: 22px;
+  border-top: 2px solid #dbeae9;
+  text-align: left;
+  font-size: 13px;
+}
+
+.settlement-details h4 {
+  margin: 24px 0 12px;
+  color: #304752;
+}
+
+.settlement-amounts {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin: 20px 0;
+}
+
+.settlement-amounts > div {
+  padding: 14px;
+  background: #f0f7f6;
+  border-radius: 8px;
+}
+
+.settlement-amounts dt {
+  color: #637681;
+  font-size: 12px;
+}
+
+.settlement-amounts dd {
+  margin: 8px 0 0;
+  color: #205b56;
+  font-size: 18px;
+  font-weight: 700;
+}
+
+.settlement-details .settlement-reference {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.settlement-deductions {
+  padding: 0;
+  list-style: none;
+}
+
+.settlement-deductions li {
+  margin-bottom: 12px;
+  padding: 14px;
+  border: 1px solid #e0e9ed;
+  border-radius: 8px;
+}
+
+.settlement-deductions dl {
+  display: grid;
+  gap: 5px;
+  margin-bottom: 0;
+}
+
+.settlement-deductions dt {
+  margin-top: 6px;
+  color: #637681;
+}
+
+.settlement-deductions dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 760px) {
+  .settlement-amounts {
+    grid-template-columns: 1fr;
+  }
+}
+
+.settlement-table .settlement-reference {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
