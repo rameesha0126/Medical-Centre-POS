@@ -1,0 +1,19 @@
+# Disposable test backends
+/server-post-payout-test/
+/server-settlement-test/
+
+# Local SQLite databases and journal files
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.sqlite3
+*.db
+
+# Dependencies and builds
+node_modules/
+dist/
+
+# Local environment secrets
+.env
+.env.*
+!.env.example
