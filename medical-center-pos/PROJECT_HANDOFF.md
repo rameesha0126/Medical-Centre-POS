@@ -1,8 +1,8 @@
 # Medical Centre POS project handoff
 
-Last updated: 2026-11-17, through Step 4F.41.
+Last updated: 2026-12-10, through Step 4F.54B.
 
-The current source checkout is the reference for implemented behavior. “Start POS Project” and “Continue POS Project Development” record prior decisions and user-reported tests. This update consolidates the supplied handoff and reported results; source code and database state were not independently inspected or tests rerun for this update.
+The current source checkout is the reference for implemented behavior. “Start POS Project” and “Continue POS Project Development” record prior decisions and user-reported tests. This update consolidates the supplied handoff and the provided conversation’s reported results through Step 4F.54B; source code, screenshot contents, and database state were not independently inspected or tests rerun for this update. Exact intermediate step numbering between 4F.42 and 4F.51 is not established by the supplied excerpt.
 
 ## Architecture and existing workflows
 
@@ -243,47 +243,135 @@ The last reported outstanding doctor adjustment balance was therefore 1000 minor
 
 These values are retained from reported results and were not independently queried during this handoff update.
 
+## Doctor settlement frontend checkpoint — through Step 4F.54B
+
+The supplied conversation records completion of the planned doctor settlement UI checks. This supersedes the earlier next task to implement frontend history and details. The latest frontend source was not supplied with this handoff, so exact component filenames and intermediate changes must be confirmed from the current checkout.
+
+### Recorded frontend coverage — Steps 4F.42–4F.51
+
+The later conversation describes doctor settlement UI coverage for settlement history and details, session previews, deductions, normal payout submission, and saved-request recovery. The full implementation discussion and individual checks for Steps 4F.42–4F.51 are not included in the supplied excerpt; do not assign invented step-by-step results or infer that all backend edge cases were tested through the UI.
+
+The UI preserves the distinction between gross entitlement, deductions recovered, and actual payment. Before editing it, inspect the current Provider Settlements implementation, shared API helper, navigation, and styling.
+
+### Lost-response recovery — Step 4F.52
+
+Recorded as passed in the supplied conversation:
+
+- The saved payout request survived browser refresh after the session had already been settled.
+- Retrying returned `replayed: true` and cleared the pending panel.
+- Final details showed one LKR 2,000.00 bank-transfer payment with reference `TEST-4F52-LOST-RESPONSE` and zero deductions.
+- The retry confirmed the original payout without recording another payment.
+
+### Cash rejection and saved retry — Step 4F.53
+
+Recorded as fully verified:
+
+- With no drawer open, the cash payout returned HTTP 409.
+- The request remained saved and the invoice remained unsettled.
+- After opening a drawer, retry produced a PAID settlement with one LKR 2,000.00 CASH payment, reference `TEST-4F53-NO-DRAWER`, and a drawer link.
+- The user supplied `GET /api/cash-sessions/current`, confirming the drawer’s expected cash decreased by LKR 2,000.00.
+
+| Field | Reported value |
+| --- | --- |
+| Drawer ID | `9d907e8a-a5dc-49eb-9335-f9cb892b4048` |
+| Status | OPEN |
+| Opening float | 300000 minor units / LKR 3,000.00 |
+| Cash received / refunded / provider repaid | 0 / 0 / 0 |
+| Cash provider paid | 200000 minor units / LKR 2,000.00 |
+| Live expected cash | 100000 minor units / LKR 1,000.00 |
+
+For this open drawer, `session.expected_cash_minor` was null; the live calculated balance was `summary.expected_cash_minor`. No later drawer balance is established.
+
+The original checklist also called for a refresh while rejected, a second closed-drawer retry, and `replayed: false` on first successful acceptance. Those individual outputs are not reproduced in the supplied excerpt; the recorded result establishes the outcomes listed above.
+
+### Unlinked-appointment blocker — Step 4F.54A
+
+Recorded as passed:
+
+- An appointment missing its doctor-session assignment triggered the assignment warning and blocked the payout UI.
+- A direct payout request returned HTTP 409.
+- Restoring the assignment returned the session to LKR 2,000.00 payable and made the payout form available.
+
+The reversible fixture was created in the disposable backend as `scripts/test-unlinked-session.ts`. Its supplied script used SQLite backup and a test audit marker, checked the disposable directory, and required a completed session with one completed, unsettled appointment. Keep this fixture and its backups confined to the disposable backend.
+
+### Missing refund-allocation blocker — Step 4F.54B
+
+Recorded as passed:
+
+- Session `a3396ea7-4e65-4a44-a494-d76723823607` was used for the refund-review fixture.
+- The fixture added a LKR 1.00 bank-transfer refund without a provider allocation to represent an incomplete historical record.
+- The preview displayed the refund-review warning and hid the payout form.
+- A direct payout request returned HTTP 409.
+- Restoration added an explicit zero doctor reduction, meaning the centre absorbed the refund.
+- The warning cleared, the payout form returned, and doctor entitlement remained LKR 2,000.00.
+
+The fixture script is `scripts/test-refund-review.ts` in the disposable backend. The reported December 16 session remained unsettled and available for future testing after restoration. Do not treat that statement as a fresh database query.
+
+Both review blockers were verified through the UI and direct API rejection. The supplied summary does not include a separate database query proving absence of settlement writes for each rejected request.
+
+## Test-state updates and source-control housekeeping
+
+The earlier drawer and adjustment figures remain historical checkpoints. The drawer above supersedes the earlier “last reported drawer” values as the latest supplied cash check. No fresh outstanding-adjustment total was supplied after the later UI tests; do not assume the earlier LKR 10 balance is still current.
+
+The correct payment route is `src/billing/payments.routes.ts`, including under the disposable backend. `src/payments/payments.routes.ts` does not exist in the reported project structure.
+
+The repository root reported by the user is:
+
+```text
+D:\Medical Centre POS
+```
+
+It contains the main application folder `medical-center-pos` and two disposable backends:
+
+- `server-post-payout-test`
+- `server-settlement-test`
+
+Both disposable backends had previously been committed to Git. A root `.gitignore` was created, and guidance was provided to ignore both folders and remove their tracked contents with `git rm -r --cached`, preserving local copies. Previously tracked `node_modules` cleanup was also reported. Completion of the final cleanup commit and push is not confirmed in the supplied conversation.
+
+Before the milestone commit:
+
+- Confirm both disposable directories are ignored and no longer tracked.
+- Exclude local SQLite databases, WAL/SHM files, fixture backups, dependencies, builds, and environment secrets.
+- Keep application source, migrations, package manifests, lockfiles, and the handoff tracked.
+- Review whether any application fixes exist only in a disposable backend; port and verify intended fixes in the main application before claiming the main checkout contains them.
+- Removing tracked files in a new commit does not erase them from earlier Git history.
+
+No migration after 010 is established by the supplied material. Primary-database migration status and parity between the main application and disposable copies remain unverified.
+
 ## Known unfinished behavior and remaining work
 
-- Frontend doctor-settlement history and details — Step 4F.42.
-- Remaining Provider Settlements frontend workflows.
+- Billing & Payments frontend: the latest supplied conversation describes it as a placeholder in the frontend version previously shared; verify against current source.
+- Lab settlement and recovery workflows remain unverified/incomplete; inspect existing implementation before adding handlers.
 - History pagination and invalid-limit tests remain unreported.
-- Settlement detail rejection checks remain unreported.
-- Cash-refund replay after drawer closure and reordered-allocation replay remain unreported.
-- Cash payouts require an open drawer but do not check available recorded drawer cash.
+- Settlement-detail rejection checks remain unreported.
+- Cash patient-refund replay after drawer closure and reordered-allocation replay remain unreported. Doctor-payout replay coverage does not establish these refund behaviors.
+- Cash payouts require an open drawer but the earlier reviewed implementation did not check available recorded drawer cash; no later change is established.
 - Separate daily-report integration remains unverified.
 - Application of recent migrations to the primary database remains unverified.
-- Lab settlement and recovery workflows remain unverified/incomplete.
-- Broader rejection and concurrent-request tests.
+- Broader rejection and concurrent-request tests remain outstanding where not explicitly covered above.
 
-Patient-refund request-key retry protection and backend doctor settlement history/details are implemented, with the reported passing checks recorded above.
+The planned remaining doctor settlement UI checks are complete through Step 4F.54B. This does not establish completion of every provider workflow or production readiness.
 
+## Next task — Step 5.1: appointment invoice display
 
-## Next task — Step 4F.42
+The agreed next development area in the supplied conversation is the Billing & Payments frontend, beginning with consultation invoices.
 
-Implement frontend doctor-settlement history and details.
+1. Save the verified milestone and this handoff; confirm source-control exclusions and main-application parity.
+2. Step 5.1: open billing from an appointment and display invoice items, total, payments, refunds, and outstanding balance.
+3. Step 5.2: create consultation invoices using backend pricing and doctor-share rules.
+4. Step 5.3: collect cash, bank-transfer, and QR payments with duplicate-submission protection appropriate to the backend contract.
+5. Step 5.4: expose refunds with explicit provider-allocation choices, including zero impact where the centre absorbs the refund.
+6. Step 5.5: printable receipts and queue integration; verify full payment before consultation.
 
-The first UI step should let staff:
+Before proposing exact Step 5.1 edits, obtain and inspect the current:
 
-- Select a doctor.
-- Browse settlement history.
-- Open a settlement to inspect its invoice items, payouts, and deductions.
+- Frontend `src/App.tsx` and any separate billing/navigation components it uses.
+- Backend invoice route file under `src/billing`.
+- Backend API route-mounting file, usually `src/index.ts`.
+- `src/billing/payments.routes.ts` if changed since the previously supplied copy.
+- Shared API helper and styling as needed by the actual frontend structure.
 
-Before proposing exact frontend changes, inspect the current:
-
-- `src/App.tsx`.
-- Dashboard sidebar and section-switching component, if separate.
-- Existing Provider Settlements component, if present.
-- Shared API/fetch helper.
-- Dashboard CSS.
-- Frontend `package.json`.
-
-A frontend-only ZIP excluding `node_modules` is suitable.
-
-Follow the existing navigation, authentication, API-request, and styling patterns. Preserve the distinction between gross entitlement, actual payment, and recovered deductions. Fully deducted settlements must display correctly with an empty payout list.
-
-Backend implementation and reported checks are complete through Step 4F.41. History pagination tests remain unreported.
-
+Do not assume earlier uploaded source remains available or current in a new conversation. Follow existing authentication, API, navigation, and styling patterns. Backend billing features already exist; inspect and reuse their contracts.
 
 ## Working approach
 
