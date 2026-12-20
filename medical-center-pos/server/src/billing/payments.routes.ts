@@ -8,6 +8,7 @@ import { requireAuth } from "../auth/auth.routes.js";
 const router = Router();
 
 const createPaymentSchema = z.object({
+  request_key: z.string().uuid(),
   amount_minor: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
   method: z.enum(["CASH", "BANK_TRANSFER", "QR"]),
   reference: z.string().trim().max(100).nullable().optional(),
@@ -106,6 +107,21 @@ type RecordedRefundResponse = {
   balance: NonNullable<ReturnType<typeof getInvoiceBalance>>;
 };
 
+type RecordedPaymentResponse = {
+  message: string;
+  payment: {
+    id: string;
+    invoice_id: string;
+    amount_minor: number;
+    method: "CASH" | "BANK_TRANSFER" | "QR";
+    cash_session_id: string | null;
+    reference: string | null;
+    status: "CONFIRMED";
+    received_by: string;
+  };
+  balance: NonNullable<ReturnType<typeof getInvoiceBalance>>;
+};
+
 // POST /api/invoices/:id/payments
 // Record a full or partial payment.
 router.post("/:id/payments", requireAuth, (req, res) => {
@@ -132,9 +148,40 @@ router.post("/:id/payments", requireAuth, (req, res) => {
   const data = parsed.data;
   const user = res.locals.user as User;
   const paymentId = randomUUID();
+  const requestJson = JSON.stringify({
+    invoice_id: invoiceId,
+    amount_minor: data.amount_minor,
+    method: data.method,
+    reference: data.reference?.trim() || null,
+  });
 
   try {
     const recordPayment = db.transaction(() => {
+      const existing = db.prepare(`
+        SELECT request_json, response_json
+        FROM payment_requests
+        WHERE request_key = ?
+      `).get(data.request_key) as {
+        request_json: string;
+        response_json: string;
+      } | undefined;
+
+      if (existing) {
+        if (existing.request_json !== requestJson) {
+          return {
+            success: false as const,
+            status: 409,
+            error: "This request key was already used for different payment details.",
+          };
+        }
+
+        return {
+          success: true as const,
+          replayed: true,
+          response: JSON.parse(existing.response_json) as RecordedPaymentResponse,
+        };
+      }
+      
       const invoice = db.prepare(`
         SELECT id, invoice_number, total_minor, status
         FROM invoices
@@ -280,6 +327,7 @@ router.post("/:id/payments", requireAuth, (req, res) => {
         user.id,
         paymentId,
         JSON.stringify({
+          request_key: data.request_key,
           invoice_id: invoiceId,
           invoice_number: invoice.invoice_number,
           amount_minor: data.amount_minor,
@@ -291,12 +339,42 @@ router.post("/:id/payments", requireAuth, (req, res) => {
         }),
       );
 
+      const balance = getInvoiceBalance(invoiceId);
+
+      if (!balance) {
+        throw new Error("Invoice disappeared while recording its payment.");
+      }
+
+      const response: RecordedPaymentResponse = {
+        message: "Payment recorded successfully.",
+        payment: {
+          id: paymentId,
+          invoice_id: invoiceId,
+          amount_minor: data.amount_minor,
+          method: data.method,
+          cash_session_id: cashSessionId,
+          reference: data.reference?.trim() || null,
+          status: "CONFIRMED",
+          received_by: user.id,
+        },
+        balance,
+      };
+
+      db.prepare(`
+        INSERT INTO payment_requests (
+          request_key, payment_id, request_json, response_json
+        ) VALUES (?, ?, ?, ?)
+      `).run(
+        data.request_key,
+        paymentId,
+        requestJson,
+        JSON.stringify(response),
+      );
+
       return {
         success: true as const,
-        cashSessionId,
-        invoice_status: newStatus,
-        total_paid_minor: newPaid,
-        outstanding_minor: newOutstanding,
+        replayed: false,
+        response,
       };
     });
 
@@ -312,21 +390,9 @@ router.post("/:id/payments", requireAuth, (req, res) => {
       return;
     }
 
-    const balance = getInvoiceBalance(invoiceId);
-
-    res.status(201).json({
-      message: "Payment recorded successfully.",
-      payment: {
-        id: paymentId,
-        invoice_id: invoiceId,
-        amount_minor: data.amount_minor,
-        method: data.method,
-        cash_session_id: result.cashSessionId,
-        reference: data.reference?.trim() || null,
-        status: "CONFIRMED",
-        received_by: user.id,
-      },
-      balance,
+    res.status(result.replayed ? 200 : 201).json({
+      ...result.response,
+      replayed: result.replayed,
     });
   } catch (error) {
     console.error("Payment recording failed:", error);

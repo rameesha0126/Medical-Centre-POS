@@ -1,8 +1,8 @@
 # Medical Centre POS project handoff
 
-Last updated: 2026-12-10, through Step 4F.54B.
+Last updated: 2026-12-20, through Step 5.4F.
 
-The current source checkout is the reference for implemented behavior. “Start POS Project” and “Continue POS Project Development” record prior decisions and user-reported tests. This update consolidates the supplied handoff and the provided conversation’s reported results through Step 4F.54B; source code, screenshot contents, and database state were not independently inspected or tests rerun for this update. Exact intermediate step numbering between 4F.42 and 4F.51 is not established by the supplied excerpt.
+The current source checkout is the reference for implemented behavior. “Start POS Project” and “Continue POS Project Development” record prior decisions and user-reported tests. This update consolidates the supplied handoff and the provided conversation’s reported results through Step 5.4F; source code, screenshot contents, and database state were not independently inspected or tests rerun for this update. Exact intermediate step numbering between 4F.42 and 4F.51 is not established by the supplied excerpt.
 
 ## Architecture and existing workflows
 
@@ -280,7 +280,7 @@ Recorded as fully verified:
 | Cash provider paid | 200000 minor units / LKR 2,000.00 |
 | Live expected cash | 100000 minor units / LKR 1,000.00 |
 
-For this open drawer, `session.expected_cash_minor` was null; the live calculated balance was `summary.expected_cash_minor`. No later drawer balance is established.
+For this open drawer, `session.expected_cash_minor` was null; the live calculated balance was `summary.expected_cash_minor`. Later drawer checks are recorded in the Step 5 billing checkpoint below.
 
 The original checklist also called for a refresh while rejected, a second closed-drawer retry, and `replayed: false` on first successful acceptance. Those individual outputs are not reproduced in the supplied excerpt; the recorded result establishes the outcomes listed above.
 
@@ -311,7 +311,7 @@ Both review blockers were verified through the UI and direct API rejection. The 
 
 ## Test-state updates and source-control housekeeping
 
-The earlier drawer and adjustment figures remain historical checkpoints. The drawer above supersedes the earlier “last reported drawer” values as the latest supplied cash check. No fresh outstanding-adjustment total was supplied after the later UI tests; do not assume the earlier LKR 10 balance is still current.
+The earlier drawer and adjustment figures remain historical checkpoints. The Step 4F.53 drawer superseded the earlier drawer values at that checkpoint; later Step 5 cash checks appear below. No fresh outstanding-adjustment total was supplied after the later UI tests; do not assume the earlier LKR 10 balance is still current.
 
 The correct payment route is `src/billing/payments.routes.ts`, including under the disposable backend. `src/payments/payments.routes.ts` does not exist in the reported project structure.
 
@@ -340,7 +340,7 @@ No migration after 010 is established by the supplied material. Primary-database
 
 ## Known unfinished behavior and remaining work
 
-- Billing & Payments frontend: the latest supplied conversation describes it as a placeholder in the frontend version previously shared; verify against current source.
+- Appointment billing frontend now supports invoice display, consultation invoice creation, payments, and refunds as recorded below. A separate Billing & Payments navigation page may still be a placeholder; its current state is unverified.
 - Lab settlement and recovery workflows remain unverified/incomplete; inspect existing implementation before adding handlers.
 - History pagination and invalid-limit tests remain unreported.
 - Settlement-detail rejection checks remain unreported.
@@ -352,26 +352,121 @@ No migration after 010 is established by the supplied material. Primary-database
 
 The planned remaining doctor settlement UI checks are complete through Step 4F.54B. This does not establish completion of every provider workflow or production readiness.
 
-## Next task — Step 5.1: appointment invoice display
+## Appointment billing and refund frontend — through Step 5.4F
 
-The agreed next development area in the supplied conversation is the Billing & Payments frontend, beginning with consultation invoices.
+The supplied conversation establishes appointment invoice display and invoice creation as prerequisites used during the later payment/refund tests. Detailed Step 5.1 and Step 5.2 implementation excerpts and individual acceptance results were not supplied; do not invent their substeps. The frontend implementation discussed is in `medical-center-pos/src/App.tsx`; backend billing routes remain under `server/src/billing` within the relevant application/backend folder.
 
-1. Save the verified milestone and this handoff; confirm source-control exclusions and main-application parity.
-2. Step 5.1: open billing from an appointment and display invoice items, total, payments, refunds, and outstanding balance.
-3. Step 5.2: create consultation invoices using backend pricing and doctor-share rules.
-4. Step 5.3: collect cash, bank-transfer, and QR payments with duplicate-submission protection appropriate to the backend contract.
-5. Step 5.4: expose refunds with explicit provider-allocation choices, including zero impact where the centre absorbs the refund.
-6. Step 5.5: printable receipts and queue integration; verify full payment before consultation.
+### Patient payments — Step 5.3
 
-Before proposing exact Step 5.1 edits, obtain and inspect the current:
+The supplied conversation records the planned payment checks as complete: bank transfer, saved-request recovery, cash-drawer rejection and retry, and QR. Detailed bank-transfer and saved-payment recovery outputs are not reproduced in this excerpt. Do not infer a migration number or tracking-table design for patient payment retries from this summary.
 
-- Frontend `src/App.tsx` and any separate billing/navigation components it uses.
-- Backend invoice route file under `src/billing`.
-- Backend API route-mounting file, usually `src/index.ts`.
-- `src/billing/payments.routes.ts` if changed since the previously supplied copy.
-- Shared API helper and styling as needed by the actual frontend structure.
+- Step 5.3D: closed-drawer rejection and successful cash-payment retry were reported. Drawer expected cash increased from 0 to 200000 minor units, matching LKR 2,000.00 received.
+- Step 5.3E: a QR payment with an empty reference was blocked by form validation without a payment request. With reference `TEST-5.3E-QR`, POST returned HTTP 201 and `replayed: false`; the payment was CONFIRMED for 200000 minor units with `cash_session_id: null`. Invoice status became PAID with zero outstanding. Drawer expected cash remained 200000 minor units.
 
-Do not assume earlier uploaded source remains available or current in a new conversation. Follow existing authentication, API, navigation, and styling patterns. Backend billing features already exist; inspect and reuse their contracts.
+### Invoice response for refunds — Step 5.4A
+
+In `src/billing/invoices.routes.ts`, `GET /api/invoices/by-appointment/:appointmentId` was extended to expose:
+
+- Per-payment `refunded_minor` and `remaining_refundable_minor`; refundable amounts are zero for payments that are not CONFIRMED.
+- A `provider_refund_items` array with invoice-item/provider identity, original share, `previously_reduced_minor`, `remaining_provider_entitlement_minor`, settlement ID/type/status, and numeric `positive_reduction_supported`.
+- An empty provider array for an appointment with no invoice.
+
+Positive reduction support reflects the current refund POST rules: unsettled items and items in PAID doctor settlements support positive reductions. Other settlement states/types permit explicit zero allocations under the recorded contract. Remaining provider entitlement reflects allocated refund reductions, independently of subsequent recovery by repayment or deduction.
+
+The disposable API TypeScript build passed. A GET returned HTTP 200 with a payment refundable balance of 200000 and provider remaining entitlement of 200000, no settlement, and positive reduction support enabled. No migration was required for Step 5.4A.
+
+### Refund form — Step 5.4B
+
+`src/App.tsx` gained the refund response types and `InvoiceRefundForm` in the appointment invoice panel. The form supports selecting the original payment, refund amount/method/reason, explicit provider allocations including zero, saved-request retries, and invoice refresh after confirmation. Keep the form available on fully refunded invoices so an unconfirmed saved request remains accessible.
+
+The supplied frontend code uses a UUID request key, validates money in minor units, and validates saved request shape and allocations before reuse. The complete current implementation must be read before editing it.
+
+Reported checks:
+
+- Frontend production build passed (`tsc -b && vite build`).
+- An empty doctor reduction required an explicit value.
+- A reduction greater than the refund amount was rejected.
+- Two accepted refunds totaling 300 minor units produced net paid 199700 and outstanding 300.
+- Later provider GET confirmed reductions totaling 200 and remaining entitlement 199800.
+
+### Lost-response recovery — Step 5.4C
+
+A test wrapper allowed the refund POST to succeed and then simulated loss of the response. The saved request remained available after invoice refresh and browser refresh. Retrying returned HTTP 200, `replayed: true`, and original refund ID `8346d1f6-67c3-4d15-94ef-e3a2f6b8266a`, reason `TEST-5.4C-LOST-RESPONSE`, amount 100, BANK_TRANSFER, and zero doctor reduction.
+
+The replay response showed total refunded 400, net paid 199600, outstanding 400, and remaining refundable 199600. The refreshed provider array showed previously reduced 200 and remaining entitlement 199800. The conversation recorded Step 5.4C as passed; a separate database count of refunds was not supplied. As established by Step 4F.39, replayed balances are the original response snapshot; use a fresh invoice GET for current balances.
+
+### Cash rejection and retry — Step 5.4D
+
+- Without an open drawer, the cash refund returned HTTP 409: `A cash session must be open before issuing cash refunds.`
+- After opening a drawer, the saved retry returned HTTP 201, `replayed: false`, amount 100, method CASH, and drawer ID `f0763810-9a2c-4001-9857-da58e4425a3b`.
+- Refund ID: `dc01b74c-ddb2-40ca-b39f-b6333b6c7efb`; reason: `TEST-5.4D-CASH`; doctor reduction: zero.
+- Total refunded became 500, net paid 199500, outstanding 500.
+- Drawer expected cash decreased from 200 to 100 minor units.
+
+The conversation records this check as passed. The supplied output does not separately reproduce the saved panel after browser refresh for this cash case.
+
+### QR refund — Step 5.4E
+
+POST returned HTTP 201 and `replayed: false` for refund `a56c01cf-7dab-440e-aa57-9d57a4e080ac`, reason `TEST-5.4E-QR`, amount 100, method QR, null drawer link, and zero doctor reduction. Total refunded became 600, net paid 199400, outstanding 600, and remaining refundable 199400. Drawer expected cash remained 100 minor units.
+
+### Shared invoice fixture — Steps 5.3E–5.4E
+
+| Field | Value |
+| --- | --- |
+| Appointment | `cc41949d-92d3-417f-b1c9-bb0003590899` |
+| Invoice | `064d6759-6719-433a-a98e-b613d4478465` / `INV-20261215-0002` |
+| Invoice item | `c0e7d4c4-d740-4014-8446-8c4aeb97aafe` |
+| Original QR payment | `9ec8b3b4-7675-4efd-92f3-cda811da069d` |
+| Original payment / invoice total | 200000 minor units / LKR 2,000.00 |
+| Latest reported total refunded | 600 minor units / LKR 6.00 |
+| Latest reported net paid / remaining refundable | 199400 minor units / LKR 1,994.00 |
+| Latest reported outstanding | 600 minor units / LKR 6.00; left unpaid during testing |
+| Last verified provider reduction / remaining entitlement | 200 / 199800 minor units at Step 5.4C; later D/E responses allocated zero |
+| Settlement association at supplied GET | None; this fixture was unsuitable for post-payout testing |
+
+### Positive doctor reduction after payout — Step 5.4F
+
+A different invoice was selected because the shared fixture above was still unsettled. A fresh HTTP 200 GET confirmed the selected item belonged to a PAID DOCTOR settlement, with 200000 refundable and 200000 remaining provider entitlement, and positive reduction support enabled.
+
+| Field | Value |
+| --- | --- |
+| Doctor | `f5d87aee-c565-41c7-98ab-f12d208d8c7f` / Dr. Example Perera |
+| Appointment | `ff8f3eae-539b-4f9d-9531-405e2323f0f7` |
+| Invoice | `07b9451f-8487-4e77-8980-e8c44941d989` / `INV-20261209-0002` |
+| Invoice item | `3ec61fa0-85af-45a2-953d-02098dc6f0ef` |
+| Original patient payment | `8a1a4c84-5e9f-4b10-8908-08f934d5cfed` / BANK_TRANSFER / `TEST-4F53-PATIENT-PAYMENT` |
+| Paid doctor settlement | `d4885763-2302-40df-a380-d670183e534c` |
+| Original provider payout | CASH, 200000 minor units, reference `TEST-4F53-NO-DRAWER` |
+| New refund | `66c0b8f4-06af-4c8d-b7a4-f79fca46e2ca` |
+| Refund reason | `TEST-5.4F-POST-PAYOUT` |
+
+The UI refund POST returned HTTP 201, `replayed: false`, amount 100, BANK_TRANSFER, `cash_session_id: null`, and `provider_reduction_minor: 100` for the selected item. The balance response showed invoice OPEN, total refunded 100, net paid 199900, outstanding 100, and remaining refundable 199900.
+
+The parent conversation recorded the screenshot checks as passed: doctor entitlement became LKR 1,999.00, outstanding recovery for this settlement became LKR 1.00, and the original settlement remained PAID with its LKR 2,000.00 cash payout, reference, and drawer link preserved. Screenshot contents were not available for independent inspection in this handoff update. The new adjustment was requested to remain PENDING and unrecovered; its exact adjustment ID was not supplied in text. Do not treat LKR 1.00 as the doctor's global adjustment balance, because earlier adjustments may also exist.
+
+The bank-transfer refund has no drawer link and should leave drawer cash unchanged; before/after drawer balances were not supplied for Step 5.4F. The most recent explicit drawer summary remains 100 minor units from Step 5.4E, not a fresh query of current state.
+
+### Checkpoint scope and remaining verification
+
+The planned refund-interface checks are recorded complete through Step 5.4F: explicit allocations, lost-response recovery, cash rejection/retry, QR separation, and positive reduction after doctor payout. This establishes the reported UI checkpoint, not production readiness or all provider workflows.
+
+- Main-application parity with disposable backend changes remains unverified.
+- No migration after 010 is identified in the supplied material. This does not establish that the current checkout has no later migrations; inspect it before giving migration instructions.
+- The previous Git cleanup/commit/push status remains unconfirmed. This handoff update does not create a Git commit.
+- Historical unreported checks listed above remain outstanding unless directly covered by these newer results.
+- A 304 response reuses a cached representation and carries no JSON response body. Obtain a fresh 200 response for balance verification; in Postman omit conditional cache headers.
+
+## Next task — Step 5.5: printable patient receipts
+
+The agreed next task is printing from the appointment invoice panel, showing patient details, services, payment history, refunds, and current balance. Printable receipts have not been implemented or tested in the supplied conversation.
+
+1. Save a Git checkpoint through Step 5.4F and track this handoff in the main project, after checking the source-control exclusions and parity described above.
+2. Keep the Step 5.4F LKR 1.00 recovery adjustment pending in the disposable database for future verification.
+3. Obtain the current frontend `src/App.tsx`, associated styles, and shared API helper before proposing exact printing edits. Read the current invoice response contract and backend routes if receipt data requirements require changes.
+4. Implement and verify printable patient receipts using current invoice data and clearly distinguished payments, refunds, and outstanding balance.
+5. Queue integration and enforcement of full payment before consultation remain part of the earlier roadmap; inspect current behavior and verify separately rather than claiming these were completed by refund tests.
+
+Do not assume earlier uploaded source remains available or current in a new conversation. Reuse established authentication, API, navigation, and styling patterns.
 
 ## Working approach
 

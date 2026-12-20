@@ -380,6 +380,41 @@ router.post("/", requireAuth, (req, res) => {
         ? Number(previous.invoice_number.slice(invoicePrefix.length))
         : 0;
 
+      if (data.appointment_id) {
+        const currentAppointment = db.prepare(`
+          SELECT patient_id, status
+          FROM appointments
+          WHERE id = ?
+        `).get(data.appointment_id) as {
+          patient_id: string;
+          status: string;
+        } | undefined;
+
+        if (
+          !currentAppointment ||
+          currentAppointment.patient_id !== data.patient_id ||
+          ["CANCELLED", "NO_SHOW", "COMPLETED"].includes(currentAppointment.status)
+        ) {
+          return {
+            ok: false as const,
+            error: "The appointment can no longer be invoiced. Refresh the queue.",
+          };
+        }
+
+        const existing = db.prepare(`
+          SELECT id FROM invoices
+          WHERE appointment_id = ? AND status != 'CANCELLED'
+          LIMIT 1
+        `).get(data.appointment_id);
+
+        if (existing) {
+          return {
+            ok: false as const,
+            error: "An invoice already exists for this appointment. Refresh the invoice.",
+          };
+        }
+      }
+
       const invoiceNumber =
         `${invoicePrefix}${String(previousNumber + 1).padStart(4, "0")}`;
 
@@ -460,10 +495,15 @@ router.post("/", requireAuth, (req, res) => {
         }),
       );
 
-      return invoiceNumber;
+      return { ok: true as const };
     });
 
-    createInvoice.immediate();
+    const creation = createInvoice.immediate();
+
+    if (!creation.ok) {
+      res.status(409).json({ error: creation.error });
+      return;
+    }
 
     const invoice = getInvoiceDetails(invoiceId);
 
@@ -476,6 +516,180 @@ router.post("/", requireAuth, (req, res) => {
     res.status(500).json({
       error: "Could not create invoice.",
     });
+  }
+});
+
+// GET /api/invoices/by-appointment/:appointmentId
+router.get("/by-appointment/:appointmentId", requireAuth, (req, res) => {
+  const parsed = z.string().uuid().safeParse(req.params.appointmentId);
+
+  if (!parsed.success) {
+    res.status(400).json({ error: "Invalid appointment ID." });
+    return;
+  }
+
+  try {
+    const result = db.transaction(() => {
+      const appointment = db.prepare(`
+        SELECT id FROM appointments WHERE id = ?
+      `).get(parsed.data);
+
+      if (!appointment) return { found: false as const };
+
+      const header = db.prepare(`
+        SELECT id, total_minor
+        FROM invoices
+        WHERE appointment_id = ? AND status != 'CANCELLED'
+        ORDER BY created_at DESC, id DESC
+        LIMIT 1
+      `).get(parsed.data) as {
+        id: string;
+        total_minor: number;
+      } | undefined;
+
+      if (!header) {
+        return {
+          found: true as const,
+          invoice: null,
+          payments: [],
+          refunds: [],
+          provider_refund_items: [],
+          balance: null,
+        };
+      }
+
+      const payments = db.prepare(`
+        SELECT
+          p.id,
+          p.amount_minor,
+          p.method,
+          p.reference,
+          p.status,
+          p.paid_at,
+          p.cash_session_id,
+          COALESCE((
+            SELECT SUM(r.amount_minor)
+            FROM refunds r
+            WHERE r.payment_id = p.id
+          ), 0) AS refunded_minor,
+          CASE
+            WHEN p.status = 'CONFIRMED' THEN MAX(
+              0,
+              p.amount_minor - COALESCE((
+                SELECT SUM(r.amount_minor)
+                FROM refunds r
+                WHERE r.payment_id = p.id
+              ), 0)
+            )
+            ELSE 0
+          END AS remaining_refundable_minor
+        FROM payments p
+        WHERE p.invoice_id = ?
+        ORDER BY p.paid_at, p.id
+      `).all(header.id);
+
+      const providerRefundItems = db.prepare(`
+        SELECT
+          ii.id AS invoice_item_id,
+          ii.description,
+          ii.doctor_id,
+          d.full_name AS doctor_name,
+          ii.lab_provider_id,
+          lp.name AS lab_provider_name,
+          ii.provider_share_minor,
+          COALESCE((
+            SELECT SUM(rpa.provider_reduction_minor)
+            FROM refund_provider_allocations rpa
+            JOIN refunds r ON r.id = rpa.refund_id
+            JOIN payments p ON p.id = r.payment_id
+            WHERE rpa.invoice_item_id = ii.id
+              AND p.status = 'CONFIRMED'
+          ), 0) AS previously_reduced_minor,
+          MAX(
+            0,
+            ii.provider_share_minor - COALESCE((
+              SELECT SUM(rpa.provider_reduction_minor)
+              FROM refund_provider_allocations rpa
+              JOIN refunds r ON r.id = rpa.refund_id
+              JOIN payments p ON p.id = r.payment_id
+              WHERE rpa.invoice_item_id = ii.id
+                AND p.status = 'CONFIRMED'
+            ), 0)
+          ) AS remaining_provider_entitlement_minor,
+          ps.id AS settlement_id,
+          ps.provider_type AS settlement_provider_type,
+          ps.status AS settlement_status,
+          CASE
+            WHEN ps.id IS NULL
+              OR (ps.provider_type = 'DOCTOR' AND ps.status = 'PAID')
+            THEN 1
+            ELSE 0
+          END AS positive_reduction_supported
+        FROM invoice_items ii
+        LEFT JOIN doctors d ON d.id = ii.doctor_id
+        LEFT JOIN lab_providers lp ON lp.id = ii.lab_provider_id
+        LEFT JOIN provider_settlement_items psi
+          ON psi.invoice_item_id = ii.id
+        LEFT JOIN provider_settlements ps ON ps.id = psi.settlement_id
+        WHERE ii.invoice_id = ?
+          AND ii.provider_share_minor > 0
+        ORDER BY ii.rowid
+      `).all(header.id);
+
+      const refunds = db.prepare(`
+        SELECT
+          r.id, r.payment_id, r.amount_minor,
+          r.reason, r.refund_method, r.cash_session_id
+        FROM refunds r
+        JOIN payments p ON p.id = r.payment_id
+        WHERE p.invoice_id = ?
+        ORDER BY r.rowid
+      `).all(header.id);
+
+      const totals = db.prepare(`
+        SELECT
+          COALESCE((
+            SELECT SUM(amount_minor) FROM payments
+            WHERE invoice_id = ? AND status = 'CONFIRMED'
+          ), 0) AS received_minor,
+          COALESCE((
+            SELECT SUM(r.amount_minor)
+            FROM refunds r
+            JOIN payments p ON p.id = r.payment_id
+            WHERE p.invoice_id = ? AND p.status = 'CONFIRMED'
+          ), 0) AS refunded_minor
+      `).get(header.id, header.id) as {
+        received_minor: number;
+        refunded_minor: number;
+      };
+
+      const netPaid = totals.received_minor - totals.refunded_minor;
+
+      return {
+        found: true as const,
+        invoice: getInvoiceDetails(header.id),
+        payments,
+        refunds,
+        provider_refund_items: providerRefundItems,
+        balance: {
+          received_minor: totals.received_minor,
+          refunded_minor: totals.refunded_minor,
+          net_paid_minor: netPaid,
+          outstanding_minor: Math.max(0, header.total_minor - netPaid),
+        },
+      };
+    })();
+
+    if (!result.found) {
+      res.status(404).json({ error: "Appointment not found." });
+      return;
+    }
+
+    const { found, ...response } = result;
+    res.json(response);
+  } catch (error) {
+    console.error("Appointment invoice lookup failed:", error);
+    res.status(500).json({ error: "Could not load the appointment invoice." });
   }
 });
 

@@ -295,7 +295,7 @@ export default function App() {
                 displayName={user.displayName}
               />
             ) : activeSection === "Appointments & Queues" ? (
-              <AppointmentsPage />
+              <AppointmentsPage actorId={user.id} />
             ) : activeSection === "Patients" ? (
               <PatientsPage />
             ) : activeSection === "Provider Settlements" ? (
@@ -481,7 +481,7 @@ function Overview({
   );
 }
 
-function AppointmentsPage() {
+function AppointmentsPage({ actorId }: { actorId: string }) {
   const [doctors, setDoctors] = useState<Doctor[]>([]);
   const [selectedDoctorId, setSelectedDoctorId] = useState("");
   const [selectedDate, setSelectedDate] = useState(localDateString());
@@ -502,6 +502,8 @@ function AppointmentsPage() {
   const [newPatientName, setNewPatientName] = useState("");
   const [newPatientPhone, setNewPatientPhone] = useState("");
   const [registeringPatient, setRegisteringPatient] = useState(false);
+
+  const [invoiceAppointmentId, setInvoiceAppointmentId] = useState("");
 
   async function loadDoctors() {
     setLoadingDoctors(true);
@@ -565,6 +567,10 @@ function AppointmentsPage() {
 
   useEffect(() => {
     void loadQueue();
+  }, [selectedDoctorId, selectedDate]);
+
+  useEffect(() => {
+    setInvoiceAppointmentId("");
   }, [selectedDoctorId, selectedDate]);
 
   async function searchPatients(query: string) {
@@ -921,6 +927,13 @@ function AppointmentsPage() {
                     </div>
 
                     <div className="queue-status-area">
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        onClick={() => setInvoiceAppointmentId(appointment.id)}
+                      >
+                        View invoice
+                      </button>
                       <span
                         className={`status-pill status-${appointment.status.toLowerCase()}`}
                       >
@@ -954,6 +967,27 @@ function AppointmentsPage() {
           </div>
         )}
       </section>
+
+      {invoiceAppointmentId &&
+        !loadingQueue &&
+        appointments.some(
+          (appointment) => appointment.id === invoiceAppointmentId,
+        ) && (
+          <AppointmentInvoicePanel
+            key={invoiceAppointmentId}
+            appointmentId={invoiceAppointmentId}
+            patientId={
+              appointments.find((item) => item.id === invoiceAppointmentId)
+                ?.patient_id ?? ""
+            }
+            appointmentStatus={
+              appointments.find((item) => item.id === invoiceAppointmentId)
+                ?.status ?? ""
+            }
+            actorId={actorId}
+            onClose={() => setInvoiceAppointmentId("")}
+          />
+        )}
 
       <div className="notice">
         <strong>Payment control reminder</strong>
@@ -2912,6 +2946,1258 @@ function DoctorSessionPayoutForm({
         disabled={saving || !balances || !!balanceError || !!deductionError}
       >
         {saving ? "Recording…" : "Record settlement"}
+      </button>
+    </form>
+  );
+}
+
+type AppointmentInvoiceResponse = {
+  invoice: {
+    id: string;
+    invoice_number: string;
+    patient_name: string;
+    patient_phone: string;
+    appointment_id: string;
+    status: string;
+    subtotal_minor: number;
+    discount_minor: number;
+    total_minor: number;
+    items: Array<{
+      id: string;
+      description: string;
+      doctor_name: string | null;
+      quantity: number;
+      unit_price_minor: number;
+      line_total_minor: number;
+    }>;
+  } | null;
+  payments: Array<{
+    id: string;
+    amount_minor: number;
+    method: string;
+    reference: string | null;
+    status: string;
+    paid_at: string;
+    refunded_minor: number;
+    remaining_refundable_minor: number;
+  }>;
+  refunds: Array<{
+    id: string;
+    payment_id: string;
+    amount_minor: number;
+    reason: string;
+    refund_method: string;
+  }>;
+  balance: {
+    received_minor: number;
+    refunded_minor: number;
+    net_paid_minor: number;
+    outstanding_minor: number;
+  } | null;
+  provider_refund_items: Array<{
+    invoice_item_id: string;
+    description: string;
+    doctor_name: string | null;
+    lab_provider_name: string | null;
+    provider_share_minor: number;
+    previously_reduced_minor: number;
+    remaining_provider_entitlement_minor: number;
+    settlement_id: string | null;
+    settlement_status: string | null;
+    positive_reduction_supported: number;
+  }>;
+};
+
+function AppointmentInvoicePanel({
+  appointmentId,
+  patientId,
+  appointmentStatus,
+  actorId,
+  onClose,
+}: {
+  appointmentId: string;
+  patientId: string;
+  appointmentStatus: string;
+  actorId: string;
+  onClose: () => void;
+}) {
+  const [data, setData] = useState<AppointmentInvoiceResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [reload, setReload] = useState(0);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoading(true);
+    setError("");
+    setData(null);
+
+    apiRequest<AppointmentInvoiceResponse>(
+      `/invoices/by-appointment/${appointmentId}`,
+      { signal: controller.signal },
+    )
+      .then((response) => {
+        if (!controller.signal.aborted) setData(response);
+      })
+      .catch((err: unknown) => {
+        if (!controller.signal.aborted) {
+          setError(
+            err instanceof Error ? err.message : "Could not load invoice.",
+          );
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+
+    return () => controller.abort();
+  }, [appointmentId, reload]);
+
+  const invoice = data?.invoice;
+  const balance = data?.balance;
+
+  return (
+    <section className="panel" aria-busy={loading}>
+      <div className="settlement-toolbar">
+        <h3>Appointment invoice</h3>
+        <div>
+          <button
+            type="button"
+            className="secondary-button"
+            disabled={loading}
+            onClick={() => setReload((value) => value + 1)}
+          >
+            Refresh invoice
+          </button>
+          {" "}
+          <button
+            type="button"
+            className="secondary-button"
+            onClick={onClose}
+          >
+            Close invoice
+          </button>
+        </div>
+      </div>
+
+      {loading ? (
+        <p role="status">Loading invoice…</p>
+      ) : error ? (
+        <p className="error-message" role="alert">{error}</p>
+      ) : data && !invoice ? (
+        <div>
+          <p>No current invoice exists for this appointment.</p>
+          {patientId &&
+          ["BOOKED", "ARRIVED", "WAITING", "READY", "IN_CONSULTATION"].includes(
+            appointmentStatus,
+          ) ? (
+            <ConsultationInvoiceCreationForm
+              appointmentId={appointmentId}
+              patientId={patientId}
+              onCreated={() => setReload((value) => value + 1)}
+            />
+          ) : (
+            <p>This appointment is not eligible for invoice creation.</p>
+          )}
+        </div>
+      ) : invoice && balance && data ? (
+        <>
+          <p>
+            <strong>{invoice.invoice_number}</strong>
+            {" · "}{statusLabel(invoice.status)}
+          </p>
+          <p>{invoice.patient_name}{" · "}{invoice.patient_phone}</p>
+
+          <div className="settlement-table-wrap">
+            <table className="settlement-table">
+              <caption>Invoice items</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Service</th>
+                  <th scope="col">Doctor</th>
+                  <th scope="col">Quantity</th>
+                  <th scope="col">Unit price</th>
+                  <th scope="col">Amount</th>
+                </tr>
+              </thead>
+              <tbody>
+                {invoice.items.map((item) => (
+                  <tr key={item.id}>
+                    <td>{item.description}</td>
+                    <td>{item.doctor_name ?? "—"}</td>
+                    <td>{item.quantity}</td>
+                    <td>{settlementMoney(item.unit_price_minor)}</td>
+                    <td>{settlementMoney(item.line_total_minor)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          <dl className="settlement-amounts">
+            <div>
+              <dt>Subtotal</dt>
+              <dd>{settlementMoney(invoice.subtotal_minor)}</dd>
+            </div>
+            <div>
+              <dt>Discount</dt>
+              <dd>{settlementMoney(invoice.discount_minor)}</dd>
+            </div>
+            <div>
+              <dt>Invoice total</dt>
+              <dd>{settlementMoney(invoice.total_minor)}</dd>
+            </div>
+          </dl>
+
+          <dl className="settlement-amounts">
+            <div>
+              <dt>Payments received</dt>
+              <dd>{settlementMoney(balance.received_minor)}</dd>
+            </div>
+            <div>
+              <dt>Refunded</dt>
+              <dd>{settlementMoney(balance.refunded_minor)}</dd>
+            </div>
+            <div>
+              <dt>Outstanding balance</dt>
+              <dd>{settlementMoney(balance.outstanding_minor)}</dd>
+            </div>
+          </dl>
+          <p>Net paid: {settlementMoney(balance.net_paid_minor)}</p>
+          <InvoicePaymentForm
+            key={invoice.id}
+            actorId={actorId}
+            invoiceId={invoice.id}
+            invoiceStatus={invoice.status}
+            outstandingMinor={balance.outstanding_minor}
+            onRecorded={() => setReload((value) => value + 1)}
+          />
+          <InvoiceRefundForm
+            key={`refund-${invoice.id}`}
+            actorId={actorId}
+            invoiceId={invoice.id}
+            invoiceStatus={invoice.status}
+            payments={data.payments}
+            providerItems={data.provider_refund_items}
+            onRecorded={() => setReload((value) => value + 1)}
+          />
+
+          <h4>Payments</h4>
+          {data.payments.length === 0 ? (
+            <p>No payments recorded.</p>
+          ) : (
+            <div className="settlement-table-wrap">
+              <table className="settlement-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Recorded at</th>
+                    <th scope="col">Method</th>
+                    <th scope="col">Reference</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Amount</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.payments.map((payment) => (
+                    <tr key={payment.id}>
+                      <td>{payment.paid_at}</td>
+                      <td>{statusLabel(payment.method)}</td>
+                      <td className="settlement-reference">
+                        {payment.reference ?? "—"}
+                      </td>
+                      <td>{statusLabel(payment.status)}</td>
+                      <td>{settlementMoney(payment.amount_minor)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          <h4>Refunds</h4>
+          {data.refunds.length === 0 ? (
+            <p>No refunds recorded.</p>
+          ) : (
+            <div className="settlement-table-wrap">
+              <table className="settlement-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Method</th>
+                    <th scope="col">Reason</th>
+                    <th scope="col">Amount</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.refunds.map((refund) => (
+                    <tr key={refund.id}>
+                      <td>{statusLabel(refund.refund_method)}</td>
+                      <td className="settlement-reference">{refund.reason}</td>
+                      <td>{settlementMoney(refund.amount_minor)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </>
+      ) : null}
+    </section>
+  );
+}
+
+type ConsultationInvoiceService = {
+  id: string;
+  name: string;
+  service_type: string;
+  default_price_minor: number;
+  is_active: number | boolean;
+};
+
+function ConsultationInvoiceCreationForm({
+  appointmentId,
+  patientId,
+  onCreated,
+}: {
+  appointmentId: string;
+  patientId: string;
+  onCreated: () => void;
+}) {
+  const [services, setServices] = useState<ConsultationInvoiceService[]>([]);
+  const [serviceId, setServiceId] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState("");
+  const [error, setError] = useState("");
+  const [reload, setReload] = useState(0);
+  const [saving, setSaving] = useState(false);
+  const [needsRefresh, setNeedsRefresh] = useState(false);
+  const inFlight = useRef(false);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoading(true);
+    setLoadError("");
+    setServices([]);
+    setServiceId("");
+
+    apiRequest<{ services: ConsultationInvoiceService[] }>("/services", {
+      signal: controller.signal,
+    })
+      .then((response) => {
+        if (controller.signal.aborted) return;
+
+        const available = response.services.filter(
+          (service) =>
+            service.service_type === "CONSULTATION" &&
+            (service.is_active === 1 || service.is_active === true) &&
+            service.default_price_minor > 0,
+        );
+
+        setServices(available);
+        if (available.length === 1) setServiceId(available[0]!.id);
+      })
+      .catch((err: unknown) => {
+        if (!controller.signal.aborted) {
+          setLoadError(
+            err instanceof Error ? err.message : "Could not load services.",
+          );
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+
+    return () => controller.abort();
+  }, [reload]);
+
+  const selected = services.find((service) => service.id === serviceId);
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (inFlight.current || needsRefresh || !selected) return;
+
+    inFlight.current = true;
+    setSaving(true);
+    setError("");
+
+    try {
+      const response = await apiRequest<{
+        invoice: {
+          id: string;
+          appointment_id: string;
+          patient_id: string;
+        };
+      }>("/invoices", {
+        method: "POST",
+        body: JSON.stringify({
+          patient_id: patientId,
+          appointment_id: appointmentId,
+          items: [{ service_id: selected.id, quantity: 1 }],
+        }),
+      });
+
+      if (
+        !response.invoice?.id ||
+        response.invoice.appointment_id !== appointmentId ||
+        response.invoice.patient_id !== patientId
+      ) {
+        throw new Error("The invoice creation response could not be verified.");
+      }
+
+      onCreated();
+    } catch (err) {
+      setNeedsRefresh(true);
+      setError(
+        `${err instanceof Error ? err.message : "Could not confirm invoice creation."} ` +
+        "Refresh the invoice to check its current state before trying again.",
+      );
+    } finally {
+      inFlight.current = false;
+      setSaving(false);
+    }
+  }
+
+  if (loading) return <p role="status">Loading consultation services…</p>;
+
+  if (loadError) {
+    return (
+      <div>
+        <p className="error-message" role="alert">{loadError}</p>
+        <button
+          type="button"
+          className="secondary-button"
+          onClick={() => setReload((value) => value + 1)}
+        >
+          Retry loading services
+        </button>
+      </div>
+    );
+  }
+
+  if (services.length === 0) {
+    return <p>No active consultation services with a positive price are available.</p>;
+  }
+
+  return (
+    <form className="booking-form" onSubmit={submit}>
+      <h4>Create consultation invoice</h4>
+
+      <div className="field">
+        <label htmlFor="invoice-consultation-service">Consultation service</label>
+        <select
+          id="invoice-consultation-service"
+          value={serviceId}
+          disabled={saving || needsRefresh}
+          onChange={(event) => setServiceId(event.target.value)}
+          required
+        >
+          <option value="">Select a consultation service</option>
+          {services.map((service) => (
+            <option key={service.id} value={service.id}>
+              {service.name} — {settlementMoney(service.default_price_minor)}
+            </option>
+          ))}
+        </select>
+      </div>
+
+      {selected && (
+        <p>
+          Quantity: 1
+          {" · "}Listed total:{" "}
+          <strong>{settlementMoney(selected.default_price_minor)}</strong>
+        </p>
+      )}
+
+      <p>
+        Creating the invoice records the amount due. Payment is collected separately.
+      </p>
+
+      {error && <p className="error-message" role="alert">{error}</p>}
+
+      <button
+        type="submit"
+        className="primary-action"
+        disabled={!selected || saving || needsRefresh}
+      >
+        {saving ? "Creating invoice…" : "Create consultation invoice"}
+      </button>
+    </form>
+  );
+}
+
+type InvoicePaymentRequest = {
+  request_key: string;
+  amount_minor: number;
+  method: "CASH" | "BANK_TRANSFER" | "QR";
+  reference: string | null;
+};
+
+function isSavedInvoicePayment(
+  value: unknown,
+): value is InvoicePaymentRequest {
+  if (!value || typeof value !== "object") return false;
+
+  const request = value as InvoicePaymentRequest;
+
+  return (
+    typeof request.request_key === "string" &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+      request.request_key,
+    ) &&
+    Number.isSafeInteger(request.amount_minor) &&
+    request.amount_minor > 0 &&
+    ["CASH", "BANK_TRANSFER", "QR"].includes(request.method) &&
+    (request.reference === null ||
+      (typeof request.reference === "string" &&
+        request.reference.length <= 100))
+  );
+}
+
+function InvoicePaymentForm({
+  actorId,
+  invoiceId,
+  invoiceStatus,
+  outstandingMinor,
+  onRecorded,
+}: {
+  actorId: string;
+  invoiceId: string;
+  invoiceStatus: string;
+  outstandingMinor: number;
+  onRecorded: () => void;
+}) {
+  const storageKey = `pos-invoice-payment:${actorId}:${invoiceId}`;
+
+  const [pending, setPending] = useState<InvoicePaymentRequest | null>(null);
+  const [ready, setReady] = useState(false);
+  const [storageError, setStorageError] = useState("");
+  const [method, setMethod] =
+    useState<InvoicePaymentRequest["method"]>("BANK_TRANSFER");
+  const [reference, setReference] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [confirmed, setConfirmed] = useState(false);
+  const inFlight = useRef(false);
+
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem(storageKey);
+
+      if (saved) {
+        const request: unknown = JSON.parse(saved);
+        if (!isSavedInvoicePayment(request)) {
+          throw new Error("Invalid saved payment.");
+        }
+        setPending(request);
+      }
+    } catch {
+      setStorageError(
+        "The saved payment could not be read. Resolve it before recording another payment for this invoice.",
+      );
+    } finally {
+      setReady(true);
+    }
+  }, [storageKey]);
+
+  async function sendPayment(request: InvoicePaymentRequest) {
+    if (inFlight.current) return;
+
+    inFlight.current = true;
+    setSaving(true);
+    setError("");
+
+    let completed = false;
+
+    try {
+      const response = await apiRequest<{
+        payment: {
+          id: string;
+          invoice_id: string;
+          amount_minor: number;
+          method: string;
+          reference: string | null;
+          status: string;
+        };
+        replayed: boolean;
+      }>(`/invoices/${invoiceId}/payments`, {
+        method: "POST",
+        body: JSON.stringify(request),
+      });
+
+      if (
+        !response.payment?.id ||
+        response.payment.invoice_id !== invoiceId ||
+        response.payment.amount_minor !== request.amount_minor ||
+        response.payment.method !== request.method ||
+        response.payment.reference !== request.reference ||
+        response.payment.status !== "CONFIRMED" ||
+        typeof response.replayed !== "boolean"
+      ) {
+        throw new Error("The payment response could not be verified.");
+      }
+
+      localStorage.removeItem(storageKey);
+      setPending(null);
+      setConfirmed(true);
+      setReference("");
+      completed = true;
+    } catch (err) {
+      setError(
+        `${err instanceof Error ? err.message : "Could not confirm payment."} ` +
+        "The saved request is retained. Retry it to confirm the result.",
+      );
+    } finally {
+      inFlight.current = false;
+      setSaving(false);
+    }
+
+    if (completed) onRecorded();
+  }
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+
+    if (
+      inFlight.current ||
+      pending ||
+      confirmed ||
+      !ready ||
+      storageError
+    ) {
+      return;
+    }
+
+    if (
+      invoiceStatus !== "OPEN" ||
+      !Number.isSafeInteger(outstandingMinor) ||
+      outstandingMinor <= 0
+    ) {
+      setError("Refresh the invoice before recording payment.");
+      return;
+    }
+
+    if (method !== "CASH" && !reference.trim()) {
+      setError("Enter a bank transfer or QR reference.");
+      return;
+    }
+
+    try {
+      const existing = localStorage.getItem(storageKey);
+
+      if (existing) {
+        const saved: unknown = JSON.parse(existing);
+        if (!isSavedInvoicePayment(saved)) {
+          throw new Error("Invalid saved payment.");
+        }
+
+        setPending(saved);
+        setError("A saved payment exists. Retry it to confirm its result.");
+        return;
+      }
+
+      const request: InvoicePaymentRequest = {
+        request_key: crypto.randomUUID(),
+        amount_minor: outstandingMinor,
+        method,
+        reference: reference.trim() || null,
+      };
+
+      localStorage.setItem(storageKey, JSON.stringify(request));
+      setPending(request);
+      void sendPayment(request);
+    } catch {
+      setStorageError(
+        "The payment request could not be safely saved or read. No new request was sent.",
+      );
+    }
+  }
+
+  if (!ready) return <p role="status">Checking saved payments…</p>;
+
+  if (storageError) {
+    return <p className="error-message" role="alert">{storageError}</p>;
+  }
+
+  if (pending) {
+    return (
+      <div className="booking-form">
+        <h4>Payment awaiting confirmation</h4>
+        <p>
+          {settlementMoney(pending.amount_minor)}
+          {" · "}{statusLabel(pending.method)}
+          {" · "}{pending.reference ?? "No reference"}
+        </p>
+        <p>
+          Retry this saved request to confirm its result. Its original request
+          key is reused to prevent a second payment.
+        </p>
+
+        {error && <p className="error-message" role="alert">{error}</p>}
+
+        <button
+          type="button"
+          className="primary-action"
+          disabled={saving}
+          onClick={() => void sendPayment(pending)}
+        >
+          {saving ? "Confirming…" : "Retry saved payment"}
+        </button>
+      </div>
+    );
+  }
+
+  if (confirmed) {
+    return <p className="success-message" role="status">Payment confirmed.</p>;
+  }
+
+  if (invoiceStatus !== "OPEN" || outstandingMinor <= 0) return null;
+
+  return (
+    <form className="booking-form" onSubmit={submit}>
+      <h4>Collect payment</h4>
+
+      <p>
+        Amount to collect:{" "}
+        <strong>{settlementMoney(outstandingMinor)}</strong>
+      </p>
+
+      <div className="field">
+        <label htmlFor="invoice-payment-method">Payment method</label>
+        <select
+          id="invoice-payment-method"
+          value={method}
+          onChange={(event) =>
+            setMethod(event.target.value as InvoicePaymentRequest["method"])
+          }
+        >
+          <option value="BANK_TRANSFER">Bank transfer</option>
+          <option value="CASH">Cash</option>
+          <option value="QR">QR</option>
+        </select>
+      </div>
+
+      <div className="field">
+        <label htmlFor="invoice-payment-reference">
+          Reference {method === "CASH" ? "(optional)" : ""}
+        </label>
+        <input
+          id="invoice-payment-reference"
+          value={reference}
+          onChange={(event) => setReference(event.target.value)}
+          maxLength={100}
+          required={method !== "CASH"}
+        />
+      </div>
+
+      {method === "CASH" && <p>An open cash drawer is required.</p>}
+      {error && <p className="error-message" role="alert">{error}</p>}
+
+      <button
+        type="submit"
+        className="primary-action"
+        disabled={saving}
+      >
+        {saving ? "Recording…" : "Record payment received"}
+      </button>
+    </form>
+  );
+}
+
+type InvoiceRefundRequest = {
+  request_key: string;
+  amount_minor: number;
+  refund_method: "CASH" | "BANK_TRANSFER" | "QR";
+  reason: string;
+  provider_allocations: Array<{
+    invoice_item_id: string;
+    provider_reduction_minor: number;
+  }>;
+};
+
+type SavedInvoiceRefund = {
+  payment_id: string;
+  request: InvoiceRefundRequest;
+};
+
+function refundAmountMinor(value: string): number | null {
+  const text = value.trim();
+  if (!/^\d+(\.\d{1,2})?$/.test(text)) return null;
+
+  const [whole, fraction = ""] = text.split(".");
+  const amount = Number(whole) * 100 + Number(fraction.padEnd(2, "0"));
+
+  return Number.isSafeInteger(amount) && amount >= 0 ? amount : null;
+}
+
+function isSavedInvoiceRefund(value: unknown): value is SavedInvoiceRefund {
+  if (!value || typeof value !== "object") return false;
+
+  const saved = value as SavedInvoiceRefund;
+  const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+  if (
+    typeof saved.payment_id !== "string" ||
+    !uuid.test(saved.payment_id) ||
+    !saved.request ||
+    typeof saved.request !== "object"
+  ) {
+    return false;
+  }
+
+  const request = saved.request;
+
+  if (
+    typeof request.request_key !== "string" ||
+    !uuid.test(request.request_key) ||
+    !Number.isSafeInteger(request.amount_minor) ||
+    request.amount_minor <= 0 ||
+    !["CASH", "BANK_TRANSFER", "QR"].includes(request.refund_method) ||
+    typeof request.reason !== "string" ||
+    !request.reason.trim() ||
+    request.reason.length > 500 ||
+    !Array.isArray(request.provider_allocations) ||
+    request.provider_allocations.length > 100
+  ) {
+    return false;
+  }
+
+  const ids = new Set<string>();
+  let total = 0;
+
+  for (const allocation of request.provider_allocations) {
+    if (
+      !allocation ||
+      typeof allocation.invoice_item_id !== "string" ||
+      !uuid.test(allocation.invoice_item_id) ||
+      ids.has(allocation.invoice_item_id) ||
+      !Number.isSafeInteger(allocation.provider_reduction_minor) ||
+      allocation.provider_reduction_minor < 0
+    ) {
+      return false;
+    }
+
+    ids.add(allocation.invoice_item_id);
+    total += allocation.provider_reduction_minor;
+    if (!Number.isSafeInteger(total)) return false;
+  }
+
+  return total <= request.amount_minor;
+}
+
+function InvoiceRefundForm({
+  actorId,
+  invoiceId,
+  invoiceStatus,
+  payments,
+  providerItems,
+  onRecorded,
+}: {
+  actorId: string;
+  invoiceId: string;
+  invoiceStatus: string;
+  payments: AppointmentInvoiceResponse["payments"];
+  providerItems: AppointmentInvoiceResponse["provider_refund_items"];
+  onRecorded: () => void;
+}) {
+  const storageKey = `pos-invoice-refund:${actorId}:${invoiceId}`;
+
+  const [pending, setPending] = useState<SavedInvoiceRefund | null>(null);
+  const [ready, setReady] = useState(false);
+  const [storageError, setStorageError] = useState("");
+  const [paymentId, setPaymentId] = useState("");
+  const [amount, setAmount] = useState("");
+  const [method, setMethod] =
+    useState<InvoiceRefundRequest["refund_method"]>("BANK_TRANSFER");
+  const [reason, setReason] = useState("");
+  const [reductions, setReductions] = useState<Record<string, string>>({});
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [confirmed, setConfirmed] = useState(false);
+  const inFlight = useRef(false);
+
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem(storageKey);
+
+      if (saved) {
+        const parsed: unknown = JSON.parse(saved);
+        if (!isSavedInvoiceRefund(parsed)) {
+          throw new Error("Invalid saved refund.");
+        }
+        setPending(parsed);
+      }
+    } catch {
+      setStorageError(
+        "The saved refund could not be read. Resolve it before recording another refund for this invoice.",
+      );
+    } finally {
+      setReady(true);
+    }
+  }, [storageKey]);
+
+  const refundablePayments = payments.filter(
+    (payment) =>
+      payment.status === "CONFIRMED" &&
+      payment.remaining_refundable_minor > 0,
+  );
+
+  const selectedPayment = refundablePayments.find(
+    (payment) => payment.id === paymentId,
+  );
+
+  async function sendRefund(saved: SavedInvoiceRefund) {
+    if (inFlight.current) return;
+
+    inFlight.current = true;
+    setSaving(true);
+    setError("");
+    let completed = false;
+
+    try {
+      const response = await apiRequest<{
+        refund: {
+          id: string;
+          invoice_id: string;
+          payment_id: string;
+          amount_minor: number;
+          refund_method: string;
+          reason: string;
+          provider_allocations: InvoiceRefundRequest["provider_allocations"];
+        };
+        replayed: boolean;
+      }>(
+        `/invoices/${invoiceId}/payments/${saved.payment_id}/refunds`,
+        {
+          method: "POST",
+          body: JSON.stringify(saved.request),
+        },
+      );
+
+      const canonicalAllocations = (
+        allocations: InvoiceRefundRequest["provider_allocations"],
+      ) => JSON.stringify(
+        allocations
+          .map((allocation) => ({
+            invoice_item_id: allocation.invoice_item_id,
+            provider_reduction_minor: allocation.provider_reduction_minor,
+          }))
+          .sort((a, b) =>
+            a.invoice_item_id.localeCompare(b.invoice_item_id),
+          ),
+      );
+
+      if (
+        !response.refund?.id ||
+        response.refund.invoice_id !== invoiceId ||
+        response.refund.payment_id !== saved.payment_id ||
+        response.refund.amount_minor !== saved.request.amount_minor ||
+        response.refund.refund_method !== saved.request.refund_method ||
+        response.refund.reason !== saved.request.reason ||
+        !Array.isArray(response.refund.provider_allocations) ||
+        canonicalAllocations(response.refund.provider_allocations) !==
+          canonicalAllocations(saved.request.provider_allocations) ||
+        typeof response.replayed !== "boolean"
+      ) {
+        throw new Error("The refund response could not be verified.");
+      }
+
+      localStorage.removeItem(storageKey);
+      setPending(null);
+      setConfirmed(true);
+      completed = true;
+    } catch (err) {
+      setError(
+        `${err instanceof Error ? err.message : "Could not confirm refund."} ` +
+        "The saved request is retained. Retry it to confirm the result.",
+      );
+    } finally {
+      inFlight.current = false;
+      setSaving(false);
+    }
+
+    if (completed) onRecorded();
+  }
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+
+    if (
+      inFlight.current ||
+      pending ||
+      confirmed ||
+      !ready ||
+      storageError
+    ) {
+      return;
+    }
+
+    const amountMinor = refundAmountMinor(amount);
+
+    if (
+      !selectedPayment ||
+      ["CANCELLED", "REFUNDED"].includes(invoiceStatus) ||
+      amountMinor === null ||
+      amountMinor <= 0 ||
+      amountMinor > selectedPayment.remaining_refundable_minor
+    ) {
+      setError("Select a payment and enter a positive refund within its refundable balance.");
+      return;
+    }
+
+    if (!reason.trim()) {
+      setError("Enter the reason for this refund.");
+      return;
+    }
+
+    if (providerItems.length > 100) {
+      setError("This invoice has too many provider items for this refund form.");
+      return;
+    }
+
+    const allocations: InvoiceRefundRequest["provider_allocations"] = [];
+    let totalReduction = 0;
+
+    for (const item of providerItems) {
+      const reduction = refundAmountMinor(
+        reductions[item.invoice_item_id] ?? "",
+      );
+
+      if (
+        reduction === null ||
+        reduction > item.remaining_provider_entitlement_minor
+      ) {
+        setError(
+          "Enter an explicit reduction for every provider item, including 0 when the centre absorbs it. Each reduction must stay within its remaining entitlement.",
+        );
+        return;
+      }
+
+      if (reduction > 0 && item.positive_reduction_supported !== 1) {
+        setError("A positive reduction is not supported for one of these settlements.");
+        return;
+      }
+
+      totalReduction += reduction;
+      allocations.push({
+        invoice_item_id: item.invoice_item_id,
+        provider_reduction_minor: reduction,
+      });
+    }
+
+    if (
+      !Number.isSafeInteger(totalReduction) ||
+      totalReduction > amountMinor
+    ) {
+      setError("Total provider reductions cannot exceed the refund amount.");
+      return;
+    }
+
+    try {
+      const existing = localStorage.getItem(storageKey);
+
+      if (existing) {
+        const saved: unknown = JSON.parse(existing);
+        if (!isSavedInvoiceRefund(saved)) {
+          throw new Error("Invalid saved refund.");
+        }
+
+        setPending(saved);
+        setError("A saved refund exists. Retry it to confirm its result.");
+        return;
+      }
+
+      const saved: SavedInvoiceRefund = {
+        payment_id: selectedPayment.id,
+        request: {
+          request_key: crypto.randomUUID(),
+          amount_minor: amountMinor,
+          refund_method: method,
+          reason: reason.trim(),
+          provider_allocations: allocations.sort((a, b) =>
+            a.invoice_item_id.localeCompare(b.invoice_item_id),
+          ),
+        },
+      };
+
+      localStorage.setItem(storageKey, JSON.stringify(saved));
+      setPending(saved);
+      void sendRefund(saved);
+    } catch {
+      setStorageError(
+        "The refund request could not be safely saved or read. No new request was sent.",
+      );
+    }
+  }
+
+  if (!ready) return <p role="status">Checking saved refunds…</p>;
+
+  if (storageError) {
+    return <p className="error-message" role="alert">{storageError}</p>;
+  }
+
+  if (pending) {
+    return (
+      <div className="booking-form">
+        <h4>Refund awaiting confirmation</h4>
+        <p>
+          {settlementMoney(pending.request.amount_minor)}
+          {" · "}{statusLabel(pending.request.refund_method)}
+        </p>
+        <p>{pending.request.reason}</p>
+        <ul>
+          {pending.request.provider_allocations.map((allocation) => (
+            <li key={allocation.invoice_item_id}>
+              Provider reduction{" "}
+              {settlementMoney(allocation.provider_reduction_minor)}
+              <small className="settlement-record-id">
+                Item {allocation.invoice_item_id}
+              </small>
+            </li>
+          ))}
+        </ul>
+        <p>
+          Retry this saved request to confirm its result. Its original request
+          key is reused to prevent a second refund.
+        </p>
+        {error && <p className="error-message" role="alert">{error}</p>}
+        <button
+          type="button"
+          className="primary-action"
+          disabled={saving}
+          onClick={() => void sendRefund(pending)}
+        >
+          {saving ? "Confirming…" : "Retry saved refund"}
+        </button>
+      </div>
+    );
+  }
+
+  if (confirmed) {
+    return <p className="success-message" role="status">Refund confirmed.</p>;
+  }
+
+  if (
+    ["CANCELLED", "REFUNDED"].includes(invoiceStatus) ||
+    refundablePayments.length === 0
+  ) {
+    return null;
+  }
+
+  return (
+    <form className="booking-form" onSubmit={submit}>
+      <h4>Record patient refund</h4>
+
+      <div className="field">
+        <label htmlFor="refund-original-payment">Original payment</label>
+        <select
+          id="refund-original-payment"
+          value={paymentId}
+          onChange={(event) => {
+            setPaymentId(event.target.value);
+            setAmount("");
+            setError("");
+          }}
+          required
+        >
+          <option value="">Select a payment</option>
+          {refundablePayments.map((payment) => (
+            <option key={payment.id} value={payment.id}>
+              {statusLabel(payment.method)}
+              {" · "}{payment.reference ?? payment.id}
+              {" · refundable "}
+              {settlementMoney(payment.remaining_refundable_minor)}
+            </option>
+          ))}
+        </select>
+      </div>
+
+      <div className="filter-grid">
+        <div className="field">
+          <label htmlFor="patient-refund-amount">Refund amount (LKR)</label>
+          <input
+            id="patient-refund-amount"
+            inputMode="decimal"
+            value={amount}
+            onChange={(event) => setAmount(event.target.value)}
+            required
+          />
+        </div>
+
+        <div className="field">
+          <label htmlFor="patient-refund-method">Refund method</label>
+          <select
+            id="patient-refund-method"
+            value={method}
+            onChange={(event) =>
+              setMethod(
+                event.target.value as InvoiceRefundRequest["refund_method"],
+              )
+            }
+          >
+            <option value="BANK_TRANSFER">Bank transfer</option>
+            <option value="CASH">Cash</option>
+            <option value="QR">QR</option>
+          </select>
+        </div>
+      </div>
+
+      <div className="field">
+        <label htmlFor="patient-refund-reason">Reason</label>
+        <textarea
+          id="patient-refund-reason"
+          value={reason}
+          onChange={(event) => setReason(event.target.value)}
+          maxLength={500}
+          required
+        />
+      </div>
+
+      <h4>Provider entitlement reductions</h4>
+      <p>
+        Enter the amount by which each provider's entitlement should decrease.
+        Enter 0 explicitly when the centre absorbs that part of the refund.
+      </p>
+
+      {providerItems.map((item) => (
+        <div className="field" key={item.invoice_item_id}>
+          <label htmlFor={`refund-provider-${item.invoice_item_id}`}>
+            {item.description}
+            {" · "}{item.doctor_name ?? item.lab_provider_name ?? "Provider"}
+          </label>
+          <p>
+            Remaining entitlement:{" "}
+            {settlementMoney(item.remaining_provider_entitlement_minor)}
+          </p>
+          {item.settlement_id && (
+            <p>
+              {item.settlement_status === "PAID"
+                ? "This item has a paid settlement. A positive reduction creates a recovery adjustment."
+                : "This item is linked to an existing settlement."}
+            </p>
+          )}
+          {item.positive_reduction_supported !== 1 && (
+            <p>Only a zero reduction is currently supported for this item.</p>
+          )}
+          <input
+            id={`refund-provider-${item.invoice_item_id}`}
+            inputMode="decimal"
+            placeholder="Enter 0 or the reduction amount"
+            value={reductions[item.invoice_item_id] ?? ""}
+            onChange={(event) =>
+              setReductions((current) => ({
+                ...current,
+                [item.invoice_item_id]: event.target.value,
+              }))
+            }
+            required
+          />
+        </div>
+      ))}
+
+      {method === "CASH" && <p>An open cash drawer is required.</p>}
+      {error && <p className="error-message" role="alert">{error}</p>}
+
+      <button type="submit" className="primary-action" disabled={saving}>
+        {saving ? "Recording…" : "Record refund issued"}
       </button>
     </form>
   );
